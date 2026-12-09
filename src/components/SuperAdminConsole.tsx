@@ -1,0 +1,1812 @@
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import {
+  Activity,
+  Briefcase,
+  Building2,
+  CalendarPlus,
+  CheckCircle2,
+  CreditCard,
+  Database,
+  Edit3,
+  ExternalLink,
+  Eye,
+  Globe,
+  LogOut,
+  Plus,
+  RotateCcw,
+  Search,
+  Shield,
+  SlidersHorizontal,
+  Trash2,
+  Upload,
+  Users,
+  X,
+} from 'lucide-react';
+import { copy } from '../shared/i18n';
+import type { JobPost, Lang, MongoIntegrationStatus, PaymentChannel, Tenant } from '../shared/types';
+import { MongoConnectDialog } from './MongoConnectDialog';
+
+interface SuperAdminConsoleProps {
+  lang: Lang;
+  token: string;
+  onOpenTenantAdmin: (tenantId: number) => void;
+  onPreviewPublicPortal: () => void;
+  onPublicPortalChanged: () => Promise<void> | void;
+  onSignOut: () => void;
+}
+
+interface PlatformStats {
+  totalOrgs: number;
+  activeSubs: number;
+  suspendedSubs: number;
+  expiringSoonCount: number;
+  totalApplicants: number;
+  totalVerified: number;
+  totalPending: number;
+  totalRevenueBdt: number;
+  totalActiveJobs: number;
+}
+
+interface GlobalFeedApp {
+  id: number;
+  tenantId: number;
+  tenantNameEn: string;
+  tenantPrefix: string;
+  applicationCode: string | null;
+  fullName: string | null;
+  nid: string;
+  mobile: string | null;
+  district: string | null;
+  jobTitleEn: string;
+  paymentMethod: string | null;
+  trxId: string | null;
+  feeAmount: number;
+  status: string;
+  paymentStatus: string;
+  submittedAt: string | null;
+}
+
+interface TenantOverviewData {
+  tenant: Tenant;
+  jobs: Array<JobPost & { applicantCount: number }>;
+  gateways: PaymentChannel[];
+  recentApps: Array<{
+    id: number;
+    applicationCode: string | null;
+    fullName: string | null;
+    nid: string;
+    mobile: string | null;
+    district: string | null;
+    paymentMethod: string | null;
+    trxId: string | null;
+    status: string;
+    paymentStatus: string;
+    examSeatPlan: string | null;
+    submittedAt: string | null;
+  }>;
+  summary: {
+    totalApps: number;
+    verifiedApps: number;
+    pendingApps: number;
+    rejectedApps: number;
+  };
+}
+
+interface OrgFormState {
+  id?: number;
+  slug: string;
+  subdomain: string;
+  nameBn: string;
+  nameEn: string;
+  taglineBn: string;
+  taglineEn: string;
+  logoUrl: string;
+  coverImageUrl: string;
+  primaryColor: string;
+  navyColor: string;
+  helplinePhone: string;
+  helplineEmail: string;
+  address: string;
+  idPrefix: string;
+  feeAmount: number;
+  deadlineDays: number;
+  contactWindowBn: string;
+  contactWindowEn: string;
+  isActivePublic: boolean;
+  subscriptionStatus: 'Active' | 'Suspended';
+  subscriptionExpiry: string;
+  adminUsername: string;
+  adminPassword: string;
+}
+
+const DEFAULT_FORM: OrgFormState = {
+  slug: '',
+  subdomain: '',
+  nameBn: '',
+  nameEn: '',
+  taglineBn: 'অফিশিয়াল অনলাইন নিয়োগ পোর্টাল',
+  taglineEn: 'Official Online Recruitment Portal',
+  logoUrl: '/src/assets/images/bank_logo_bengal_1796766578804.jpg',
+  coverImageUrl: '/src/assets/images/hero_bank_headquarters_1796766580363.jpg',
+  primaryColor: '#0E9F8E',
+  navyColor: '#0B1F3A',
+  helplinePhone: '+880 9612-004500',
+  helplineEmail: 'careers@organization.com.bd',
+  address: 'Motijheel C/A, Dhaka-1000',
+  idPrefix: 'ORG',
+  feeAmount: 500,
+  deadlineDays: 21,
+  contactWindowBn: 'আবেদন শেষের ১৫ কার্যদিবসের মধ্যে SMS ও ইমেইলে জানানো হবে',
+  contactWindowEn: 'Shortlisted candidates will be notified via SMS & email within 15 working days',
+  isActivePublic: false,
+  subscriptionStatus: 'Active',
+  subscriptionExpiry: '2027-12-31',
+  adminUsername: '',
+  adminPassword: '',
+};
+
+function addDaysToIso(baseDate: string, days: number): string {
+  const parsed = new Date(`${baseDate}T00:00:00Z`);
+  const anchor = Number.isNaN(parsed.getTime()) || parsed.getTime() < Date.now()
+    ? new Date()
+    : parsed;
+  const target = new Date(anchor.getTime() + days * 86400000);
+  return target.toISOString().slice(0, 10);
+}
+
+function daysUntil(expiry: string): number {
+  const target = new Date(`${expiry}T23:59:59Z`).getTime();
+  if (Number.isNaN(target)) return 0;
+  return Math.ceil((target - Date.now()) / 86400000);
+}
+
+function statusTextColor(status: string): string {
+  if (status === 'verified') return 'text-[var(--status-success)]';
+  if (status === 'rejected') return 'text-[var(--status-danger)]';
+  if (status === 'submitted_pending' || status === 'payment_verifying') {
+    return 'text-[var(--status-warning)]';
+  }
+  return 'text-[var(--text-muted)]';
+}
+
+export const SuperAdminConsole: React.FC<SuperAdminConsoleProps> = ({
+  lang,
+  token,
+  onOpenTenantAdmin,
+  onPreviewPublicPortal,
+  onPublicPortalChanged,
+  onSignOut,
+}) => {
+  const t = copy[lang];
+  const [activeTab, setActiveTab] = useState<'orgs' | 'feed' | 'licensing'>('orgs');
+  const [orgs, setOrgs] = useState<Tenant[]>([]);
+  const [platformStats, setPlatformStats] = useState<PlatformStats | null>(null);
+  const [recentGlobalApps, setRecentGlobalApps] = useState<GlobalFeedApp[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [busy, setBusy] = useState(false);
+  const [feedback, setFeedback] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
+
+  // Filters
+  const [orgSearch, setOrgSearch] = useState('');
+  const [orgFilter, setOrgFilter] = useState<'all' | 'active' | 'suspended' | 'expiring'>('all');
+  const [feedSearch, setFeedSearch] = useState('');
+  const [feedTenantFilter, setFeedTenantFilter] = useState<string>('all');
+  const [feedStatusFilter, setFeedStatusFilter] = useState<string>('all');
+
+  // Modals
+  const [modalOpen, setModalOpen] = useState(false);
+  const [form, setForm] = useState<OrgFormState>(DEFAULT_FORM);
+  const [confirmDeleteId, setConfirmDeleteId] = useState<number | null>(null);
+  const [confirmReset, setConfirmReset] = useState(false);
+  const [inspectorData, setInspectorData] = useState<TenantOverviewData | null>(null);
+  const [inspectorLoading, setInspectorLoading] = useState(false);
+  const [mongoDialogOpen, setMongoDialogOpen] = useState(false);
+  const [mongoStatus, setMongoStatus] = useState<MongoIntegrationStatus | null>(null);
+
+  const loadOrgs = useCallback(async () => {
+    setLoading(true);
+    try {
+      const [res, mongoRes] = await Promise.all([
+        fetch('/api/super-admin/tenants', {
+          headers: { Authorization: `Bearer ${token}` },
+        }),
+        fetch('/api/super-admin/integrations/mongodb', {
+          headers: { Authorization: `Bearer ${token}` },
+        }),
+      ]);
+      if (res.ok) {
+        const data = await res.json();
+        setOrgs(data.tenants || []);
+        setPlatformStats(data.platformStats || null);
+        setRecentGlobalApps(data.recentGlobalApps || []);
+      }
+      if (mongoRes.ok) {
+        const mData = await mongoRes.json();
+        setMongoStatus(mData.integration || null);
+      }
+    } finally {
+      setLoading(false);
+    }
+  }, [token]);
+
+  useEffect(() => {
+    loadOrgs();
+  }, [loadOrgs]);
+
+  const today = new Date().toISOString().slice(0, 10);
+  const in30Days = new Date(Date.now() + 30 * 86400000).toISOString().slice(0, 10);
+
+  const filteredOrgs = useMemo(() => {
+    const q = orgSearch.trim().toLowerCase();
+    return orgs.filter((org) => {
+      if (orgFilter === 'active') {
+        if (org.subscriptionStatus !== 'Active' || org.subscriptionExpiry < today) return false;
+      } else if (orgFilter === 'suspended') {
+        if (org.subscriptionStatus === 'Active' && org.subscriptionExpiry >= today) return false;
+      } else if (orgFilter === 'expiring') {
+        if (
+          org.subscriptionStatus !== 'Active' ||
+          org.subscriptionExpiry < today ||
+          org.subscriptionExpiry > in30Days
+        ) {
+          return false;
+        }
+      }
+
+      if (!q) return true;
+      return (
+        org.nameEn.toLowerCase().includes(q) ||
+        org.nameBn.toLowerCase().includes(q) ||
+        org.slug.toLowerCase().includes(q) ||
+        org.subdomain.toLowerCase().includes(q) ||
+        org.idPrefix.toLowerCase().includes(q) ||
+        (org.adminUsername || '').toLowerCase().includes(q)
+      );
+    });
+  }, [orgs, orgSearch, orgFilter, today, in30Days]);
+
+  const filteredFeed = useMemo(() => {
+    const q = feedSearch.trim().toLowerCase();
+    return recentGlobalApps.filter((item) => {
+      if (feedTenantFilter !== 'all' && String(item.tenantId) !== feedTenantFilter) return false;
+      if (feedStatusFilter !== 'all' && item.status !== feedStatusFilter) return false;
+      if (!q) return true;
+      return (
+        (item.applicationCode || '').toLowerCase().includes(q) ||
+        (item.fullName || '').toLowerCase().includes(q) ||
+        (item.trxId || '').toLowerCase().includes(q) ||
+        (item.mobile || '').toLowerCase().includes(q) ||
+        item.tenantNameEn.toLowerCase().includes(q) ||
+        item.jobTitleEn.toLowerCase().includes(q)
+      );
+    });
+  }, [recentGlobalApps, feedSearch, feedTenantFilter, feedStatusFilter]);
+
+  const handleImageUpload = (field: 'logoUrl' | 'coverImageUrl', file: File) => {
+    if (!['image/jpeg', 'image/png', 'image/webp'].includes(file.type)) {
+      setFeedback({ type: 'err', text: 'Only JPG, PNG, or WebP images are allowed.' });
+      return;
+    }
+    if (file.size > 2 * 1024 * 1024) {
+      setFeedback({ type: 'err', text: 'Image must be 2 MB or smaller.' });
+      return;
+    }
+    const reader = new FileReader();
+    reader.onload = () => {
+      const dataUrl = String(reader.result || '');
+      setForm((prev) => ({ ...prev, [field]: dataUrl }));
+    };
+    reader.readAsDataURL(file);
+  };
+
+  const openCreateModal = () => {
+    setForm({
+      ...DEFAULT_FORM,
+      subscriptionExpiry: new Date(Date.now() + 365 * 86400000).toISOString().slice(0, 10),
+    });
+    setModalOpen(true);
+  };
+
+  const openEditModal = (org: Tenant) => {
+    setForm({
+      id: org.id,
+      slug: org.slug,
+      subdomain: org.subdomain,
+      nameBn: org.nameBn,
+      nameEn: org.nameEn,
+      taglineBn: org.taglineBn,
+      taglineEn: org.taglineEn,
+      logoUrl: org.logoUrl,
+      coverImageUrl: org.coverImageUrl,
+      primaryColor: org.primaryColor,
+      navyColor: org.navyColor,
+      helplinePhone: org.helplinePhone,
+      helplineEmail: org.helplineEmail,
+      address: org.address,
+      idPrefix: org.idPrefix,
+      feeAmount: org.feeAmount,
+      deadlineDays: org.deadlineDays,
+      contactWindowBn: org.contactWindowBn,
+      contactWindowEn: org.contactWindowEn,
+      isActivePublic: org.isActivePublic,
+      subscriptionStatus: org.subscriptionStatus === 'Suspended' ? 'Suspended' : 'Active',
+      subscriptionExpiry: org.subscriptionExpiry,
+      adminUsername: org.adminUsername || 'admin',
+      adminPassword: '',
+    });
+    setModalOpen(true);
+  };
+
+  const openInspector = async (orgId: number) => {
+    setInspectorLoading(true);
+    setInspectorData(null);
+    try {
+      const res = await fetch(`/api/super-admin/tenants/${orgId}/overview`, {
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      if (res.ok) {
+        const data = await res.json();
+        setInspectorData(data);
+      } else {
+        const err = await res.json();
+        setFeedback({ type: 'err', text: err.error || 'Failed to inspect organization.' });
+      }
+    } finally {
+      setInspectorLoading(false);
+    }
+  };
+
+  const handleSaveOrg = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setBusy(true);
+    setFeedback(null);
+    try {
+      const isEdit = Boolean(form.id);
+      const url = isEdit
+        ? `/api/super-admin/tenants/${form.id}`
+        : '/api/super-admin/tenants';
+      const payload: Record<string, any> = {
+        ...form,
+        feeAmount: Number(form.feeAmount),
+        deadlineDays: Number(form.deadlineDays),
+      };
+      if (!form.adminPassword) delete payload.adminPassword;
+
+      const res = await fetch(url, {
+        method: isEdit ? 'PATCH' : 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify(payload),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        setFeedback({ type: 'err', text: data.error || 'Failed to save organization.' });
+      } else {
+        setModalOpen(false);
+        setFeedback({
+          type: 'ok',
+          text: isEdit ? 'Organization settings & licensing updated.' : 'New organization provisioned.',
+        });
+        await loadOrgs();
+        await onPublicPortalChanged();
+      }
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleSetActivePublic = async (orgId: number) => {
+    setBusy(true);
+    setFeedback(null);
+    try {
+      const res = await fetch(`/api/super-admin/tenants/${orgId}/activate`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        setFeedback({ type: 'err', text: data.error || 'Failed to switch active portal.' });
+      } else {
+        setFeedback({
+          type: 'ok',
+          text: `${data.tenant.nameEn} is now serving visitors on the public homepage.`,
+        });
+        await loadOrgs();
+        await onPublicPortalChanged();
+      }
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleQuickSubscription = async (
+    orgId: number,
+    updates: { subscriptionStatus?: 'Active' | 'Suspended'; subscriptionExpiry?: string },
+    successLabel: string
+  ) => {
+    setBusy(true);
+    setFeedback(null);
+    try {
+      const res = await fetch(`/api/super-admin/tenants/${orgId}/subscription`, {
+        method: 'PATCH',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify(updates),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        setFeedback({ type: 'err', text: data.error || 'Failed to update subscription.' });
+      } else {
+        setFeedback({ type: 'ok', text: successLabel });
+        await loadOrgs();
+        await onPublicPortalChanged();
+      }
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleDeleteOrg = async (orgId: number) => {
+    setBusy(true);
+    setFeedback(null);
+    try {
+      const res = await fetch(`/api/super-admin/tenants/${orgId}`, {
+        method: 'DELETE',
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        setFeedback({ type: 'err', text: data.error || 'Failed to delete organization.' });
+      } else {
+        setConfirmDeleteId(null);
+        setFeedback({ type: 'ok', text: 'Organization removed.' });
+        await loadOrgs();
+        await onPublicPortalChanged();
+      }
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleResetDemo = async () => {
+    setBusy(true);
+    setFeedback(null);
+    try {
+      const res = await fetch('/api/super-admin/reset-demo', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      if (res.ok) {
+        setConfirmReset(false);
+        setFeedback({ type: 'ok', text: 'Demo SaaS organizations and applicants reset.' });
+        await loadOrgs();
+        await onPublicPortalChanged();
+      } else {
+        const d = await res.json();
+        setFeedback({ type: 'err', text: d.error || 'Reset failed.' });
+      }
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <div className="mx-auto max-w-[1360px] space-y-6 px-4 py-8 sm:px-6">
+      {/* Header Bar */}
+      <div className="card-surface flex flex-wrap items-center justify-between gap-4 p-6">
+        <div className="flex items-center gap-3.5">
+          <div className="flex h-11 w-11 items-center justify-center rounded-xl bg-[var(--brand-navy)] text-white">
+            <Shield className="h-5 w-5" />
+          </div>
+          <div>
+            <h1 className="text-xl font-bold text-[var(--text-primary)]">{t.superAdminTitle}</h1>
+            <p className="text-xs text-[var(--text-muted)]">
+              Multi-Tenant SaaS Control Center · Active Public Portal Switching · Licensing & Platform Telemetry
+            </p>
+          </div>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2.5">
+          <button
+            type="button"
+            onClick={() => setMongoDialogOpen(true)}
+            className={`inline-flex min-h-[42px] items-center gap-2 rounded-[10px] border px-4 text-xs font-semibold whitespace-nowrap ${
+              mongoStatus?.configured && mongoStatus.status === 'connected'
+                ? 'border-[#00684A]/40 bg-[#00684A]/10 text-[#00684A] hover:bg-[#00684A]/15'
+                : 'border-[var(--border-hairline)] text-[var(--text-primary)] hover:bg-[var(--surface-subtle)]'
+            }`}
+          >
+            <Database className="h-3.5 w-3.5" />
+            <span>
+              {mongoStatus?.configured && mongoStatus.status === 'connected'
+                ? 'MongoDB Connected'
+                : 'Connect MongoDB'}
+            </span>
+          </button>
+
+          <button
+            type="button"
+            onClick={onPreviewPublicPortal}
+            className="inline-flex min-h-[42px] items-center gap-2 rounded-[10px] border border-[var(--border-hairline)] px-4 text-xs font-semibold text-[var(--text-secondary)] hover:bg-[var(--surface-subtle)] whitespace-nowrap"
+          >
+            <ExternalLink className="h-3.5 w-3.5" />
+            <span>Preview Live Portal</span>
+          </button>
+
+          {confirmReset ? (
+            <div className="flex items-center gap-2 rounded-lg border border-[var(--status-danger)]/30 bg-[var(--status-danger)]/5 px-3 py-1.5 text-xs">
+              <span className="font-medium text-[var(--status-danger)]">Reset all demo data?</span>
+              <button
+                type="button"
+                disabled={busy}
+                onClick={handleResetDemo}
+                className="font-bold text-[var(--status-danger)] underline"
+              >
+                Confirm
+              </button>
+              <button
+                type="button"
+                onClick={() => setConfirmReset(false)}
+                className="text-[var(--text-muted)]"
+              >
+                Cancel
+              </button>
+            </div>
+          ) : (
+            <button
+              type="button"
+              onClick={() => setConfirmReset(true)}
+              className="inline-flex min-h-[42px] items-center gap-2 rounded-[10px] border border-[var(--border-hairline)] px-4 text-xs font-semibold text-[var(--text-secondary)] hover:bg-[var(--surface-subtle)] whitespace-nowrap"
+            >
+              <RotateCcw className="h-3.5 w-3.5" />
+              <span>Reset Demo Data</span>
+            </button>
+          )}
+
+          <button
+            type="button"
+            onClick={openCreateModal}
+            className="btn-primary inline-flex min-h-[42px] items-center gap-2 px-4 text-xs whitespace-nowrap"
+          >
+            <Plus className="h-4 w-4" />
+            <span>Add Client Organization</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={onSignOut}
+            className="inline-flex min-h-[42px] items-center gap-2 rounded-[10px] border border-[var(--border-hairline)] px-4 text-xs font-semibold text-[var(--text-secondary)] hover:bg-[var(--surface-subtle)] whitespace-nowrap"
+          >
+            <LogOut className="h-3.5 w-3.5" />
+            <span>{t.signOut}</span>
+          </button>
+        </div>
+      </div>
+
+      {/* Platform Executive KPI Row */}
+      {platformStats && (
+        <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-5">
+          <div className="card-surface p-5">
+            <div className="flex items-center justify-between text-xs font-semibold text-[var(--text-muted)]">
+              <span>Organizations</span>
+              <Building2 className="h-4 w-4 text-[var(--brand-primary)]" />
+            </div>
+            <p className="mt-2 font-mono-tabular text-2xl font-bold text-[var(--text-primary)]">
+              {platformStats.totalOrgs}
+            </p>
+            <p className="mt-1 text-xs text-[var(--text-muted)]">
+              <span className="font-semibold text-[var(--status-success)]">
+                {platformStats.activeSubs} Active
+              </span>{' '}
+              · {platformStats.suspendedSubs} Suspended
+            </p>
+          </div>
+
+          <div className="card-surface p-5">
+            <div className="flex items-center justify-between text-xs font-semibold text-[var(--text-muted)]">
+              <span>Platform Applicants</span>
+              <Users className="h-4 w-4 text-[var(--brand-navy)]" />
+            </div>
+            <p className="mt-2 font-mono-tabular text-2xl font-bold text-[var(--text-primary)]">
+              {platformStats.totalApplicants}
+            </p>
+            <p className="mt-1 text-xs text-[var(--text-muted)]">
+              <span className="font-semibold text-[var(--status-success)]">
+                {platformStats.totalVerified} Verified
+              </span>{' '}
+              · {platformStats.totalPending} Pending
+            </p>
+          </div>
+
+          <div className="card-surface p-5">
+            <div className="flex items-center justify-between text-xs font-semibold text-[var(--text-muted)]">
+              <span>Active Circulars</span>
+              <Briefcase className="h-4 w-4 text-[var(--brand-primary)]" />
+            </div>
+            <p className="mt-2 font-mono-tabular text-2xl font-bold text-[var(--text-primary)]">
+              {platformStats.totalActiveJobs}
+            </p>
+            <p className="mt-1 text-xs text-[var(--text-muted)]">
+              Across all client portals
+            </p>
+          </div>
+
+          <div className="card-surface p-5">
+            <div className="flex items-center justify-between text-xs font-semibold text-[var(--text-muted)]">
+              <span>Platform Fee Volume</span>
+              <CreditCard className="h-4 w-4 text-[var(--status-success)]" />
+            </div>
+            <p className="mt-2 font-mono-tabular text-2xl font-bold text-[var(--text-primary)]">
+              ৳{platformStats.totalRevenueBdt.toLocaleString()}
+            </p>
+            <p className="mt-1 text-xs text-[var(--text-muted)]">
+              Submitted & verified payments
+            </p>
+          </div>
+
+          <div className="card-surface p-5">
+            <div className="flex items-center justify-between text-xs font-semibold text-[var(--text-muted)]">
+              <span>Expiring ≤ 30 Days</span>
+              <Activity className="h-4 w-4 text-[var(--status-warning)]" />
+            </div>
+            <p
+              className={`mt-2 font-mono-tabular text-2xl font-bold ${
+                platformStats.expiringSoonCount > 0
+                  ? 'text-[var(--status-warning)]'
+                  : 'text-[var(--text-primary)]'
+              }`}
+            >
+              {platformStats.expiringSoonCount}
+            </p>
+            <p className="mt-1 text-xs text-[var(--text-muted)]">
+              Licenses needing renewal
+            </p>
+          </div>
+        </div>
+      )}
+
+      {/* Navigation Tabs */}
+      <div className="card-surface flex flex-wrap items-center justify-between gap-3 p-2">
+        <div className="flex flex-wrap gap-1.5">
+          <button
+            type="button"
+            onClick={() => setActiveTab('orgs')}
+            className={`min-h-[40px] rounded-lg px-4 text-xs font-semibold transition-colors whitespace-nowrap ${
+              activeTab === 'orgs'
+                ? 'bg-[var(--brand-navy)] text-white'
+                : 'text-[var(--text-secondary)] hover:bg-[var(--surface-subtle)]'
+            }`}
+          >
+            Organizations & Portals ({orgs.length})
+          </button>
+          <button
+            type="button"
+            onClick={() => setActiveTab('feed')}
+            className={`min-h-[40px] rounded-lg px-4 text-xs font-semibold transition-colors whitespace-nowrap ${
+              activeTab === 'feed'
+                ? 'bg-[var(--brand-navy)] text-white'
+                : 'text-[var(--text-secondary)] hover:bg-[var(--surface-subtle)]'
+            }`}
+          >
+            Global Applications Feed ({recentGlobalApps.length})
+          </button>
+          <button
+            type="button"
+            onClick={() => setActiveTab('licensing')}
+            className={`min-h-[40px] rounded-lg px-4 text-xs font-semibold transition-colors whitespace-nowrap ${
+              activeTab === 'licensing'
+                ? 'bg-[var(--brand-navy)] text-white'
+                : 'text-[var(--text-secondary)] hover:bg-[var(--surface-subtle)]'
+            }`}
+          >
+            Subscription & Licensing Ledger
+          </button>
+        </div>
+      </div>
+
+      {feedback && (
+        <div
+          className={`card-surface px-5 py-3.5 text-sm font-medium ${
+            feedback.type === 'ok'
+              ? 'border-[var(--status-success)]/30 text-[var(--status-success)]'
+              : 'border-[var(--status-danger)]/30 text-[var(--status-danger)]'
+          }`}
+        >
+          {feedback.text}
+        </div>
+      )}
+
+      {loading ? (
+        <div className="card-surface h-48 animate-pulse p-8" />
+      ) : (
+        <>
+          {/* TAB 1: ORGANIZATIONS & PORTALS */}
+          {activeTab === 'orgs' && (
+            <div className="space-y-5">
+              {/* Search & Status Filter */}
+              <div className="card-surface flex flex-wrap items-center justify-between gap-3 p-4">
+                <div className="relative min-w-[240px] flex-1 max-w-md">
+                  <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-[var(--text-muted)]" />
+                  <input
+                    type="text"
+                    value={orgSearch}
+                    onChange={(e) => setOrgSearch(e.target.value)}
+                    placeholder="Search name, slug, subdomain, prefix, or admin..."
+                    className="min-h-[40px] w-full rounded-lg border border-[var(--border-hairline)] pl-9 pr-3 text-xs"
+                  />
+                </div>
+                <div className="flex flex-wrap items-center gap-1.5">
+                  {(
+                    [
+                      { id: 'all', label: 'All' },
+                      { id: 'active', label: 'Active' },
+                      { id: 'suspended', label: 'Suspended / Expired' },
+                      { id: 'expiring', label: 'Expiring ≤ 30d' },
+                    ] as const
+                  ).map((f) => (
+                    <button
+                      key={f.id}
+                      type="button"
+                      onClick={() => setOrgFilter(f.id)}
+                      className={`min-h-[38px] rounded-lg px-3.5 text-xs font-semibold whitespace-nowrap ${
+                        orgFilter === f.id
+                          ? 'bg-[var(--brand-primary)] text-white'
+                          : 'border border-[var(--border-hairline)] text-[var(--text-secondary)] hover:bg-[var(--surface-subtle)]'
+                      }`}
+                    >
+                      {f.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              {filteredOrgs.length === 0 ? (
+                <div className="card-surface p-10 text-center text-sm text-[var(--text-muted)]">
+                  No organizations match the current search or filter.
+                </div>
+              ) : (
+                <div className="grid grid-cols-1 gap-5 md:grid-cols-2 lg:grid-cols-3">
+                  {filteredOrgs.map((org) => {
+                    const isExpired = org.subscriptionExpiry < today;
+                    const licenseOk = org.subscriptionStatus === 'Active' && !isExpired;
+                    return (
+                      <div
+                        key={org.id}
+                        className={`card-surface flex flex-col justify-between p-6 ${
+                          org.isActivePublic ? 'ring-2 ring-[var(--brand-primary)]' : ''
+                        }`}
+                      >
+                        <div>
+                          <div className="flex items-start justify-between gap-3">
+                            <div className="flex items-center gap-3">
+                              <img
+                                src={org.logoUrl}
+                                alt={org.nameEn}
+                                className="h-12 w-12 rounded-xl border border-[var(--border-hairline)] bg-white object-contain p-1"
+                              />
+                              <div>
+                                <p className="text-sm font-bold text-[var(--text-primary)]">{org.nameEn}</p>
+                                <p className="text-xs text-[var(--text-muted)]">{org.nameBn}</p>
+                                <p className="mt-0.5 font-mono-tabular text-[11px] text-[var(--text-muted)]">
+                                  /{org.slug} · {org.subdomain}
+                                </p>
+                              </div>
+                            </div>
+                          </div>
+
+                          <div className="mt-4 space-y-2 border-t border-[var(--border-hairline)] pt-4 text-xs">
+                            <div className="flex justify-between">
+                              <span className="text-[var(--text-muted)]">Public Status:</span>
+                              {org.isActivePublic ? (
+                                <span className="inline-flex items-center gap-1 font-bold text-[var(--brand-primary)]">
+                                  <Globe className="h-3.5 w-3.5" />
+                                  Active Public Portal
+                                </span>
+                              ) : (
+                                <span className="text-[var(--text-muted)]">Standby</span>
+                              )}
+                            </div>
+                            <div className="flex justify-between">
+                              <span className="text-[var(--text-muted)]">License:</span>
+                              <span
+                                className={`font-semibold ${
+                                  licenseOk ? 'text-[var(--status-success)]' : 'text-[var(--status-danger)]'
+                                }`}
+                              >
+                                {org.subscriptionStatus} · Exp {org.subscriptionExpiry}
+                              </span>
+                            </div>
+                            <div className="flex justify-between">
+                              <span className="text-[var(--text-muted)]">Applicants:</span>
+                              <span className="font-mono-tabular text-[var(--text-primary)]">
+                                <span className="font-bold">{org.applicantCount ?? 0}</span> total ·{' '}
+                                {org.verifiedCount ?? 0} verified · {org.pendingCount ?? 0} pending
+                              </span>
+                            </div>
+                            <div className="flex justify-between">
+                              <span className="text-[var(--text-muted)]">Circulars / Fee Volume:</span>
+                              <span className="font-mono-tabular font-semibold text-[var(--text-primary)]">
+                                {org.activeJobCount ?? 0} open · ৳{(org.revenueBdt ?? 0).toLocaleString()}
+                              </span>
+                            </div>
+                            <div className="flex justify-between">
+                              <span className="text-[var(--text-muted)]">ID Prefix / Fee:</span>
+                              <span className="font-mono-tabular text-[var(--text-primary)]">
+                                {org.idPrefix} · ৳{org.feeAmount}
+                              </span>
+                            </div>
+                            <div className="flex justify-between">
+                              <span className="text-[var(--text-muted)]">Admin / Helpline:</span>
+                              <span className="font-mono-tabular text-[var(--text-primary)]">
+                                {org.adminUsername || 'admin'} · {org.helplinePhone}
+                              </span>
+                            </div>
+                          </div>
+                        </div>
+
+                        <div className="mt-5 space-y-2 border-t border-[var(--border-hairline)] pt-4">
+                          {!org.isActivePublic ? (
+                            <button
+                              type="button"
+                              disabled={busy}
+                              onClick={() => handleSetActivePublic(org.id)}
+                              className="btn-primary flex w-full items-center justify-center gap-2 px-4 text-xs"
+                            >
+                              <CheckCircle2 className="h-4 w-4" />
+                              <span>Set as Active Public Portal</span>
+                            </button>
+                          ) : (
+                            <div className="flex min-h-[40px] items-center justify-center gap-1.5 rounded-[10px] bg-[var(--brand-primary)]/10 text-xs font-bold text-[var(--brand-primary)]">
+                              <Globe className="h-4 w-4" />
+                              <span>Currently Serving Public Visitors</span>
+                            </div>
+                          )}
+
+                          <div className="grid grid-cols-2 gap-2">
+                            <button
+                              type="button"
+                              onClick={() => openInspector(org.id)}
+                              className="flex min-h-[38px] items-center justify-center gap-1.5 rounded-lg border border-[var(--border-hairline)] text-xs font-semibold text-[var(--text-primary)] hover:bg-[var(--surface-subtle)]"
+                            >
+                              <Eye className="h-3.5 w-3.5" />
+                              <span>Inspect</span>
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => onOpenTenantAdmin(org.id)}
+                              className="flex min-h-[38px] items-center justify-center gap-1.5 rounded-lg border border-[var(--border-hairline)] text-xs font-semibold text-[var(--brand-navy)] hover:bg-[var(--surface-subtle)]"
+                            >
+                              <SlidersHorizontal className="h-3.5 w-3.5" />
+                              <span>Org Admin</span>
+                            </button>
+                          </div>
+
+                          <div className="flex items-center gap-2">
+                            <button
+                              type="button"
+                              onClick={() => openEditModal(org)}
+                              className="flex min-h-[38px] flex-1 items-center justify-center gap-1.5 rounded-lg border border-[var(--border-hairline)] text-xs font-semibold text-[var(--text-primary)] hover:bg-[var(--surface-subtle)]"
+                            >
+                              <Edit3 className="h-3.5 w-3.5" />
+                              <span>Edit Settings & License</span>
+                            </button>
+
+                            {orgs.length > 1 && (
+                              confirmDeleteId === org.id ? (
+                                <button
+                                  type="button"
+                                  disabled={busy}
+                                  onClick={() => handleDeleteOrg(org.id)}
+                                  className="min-h-[38px] rounded-lg bg-[var(--status-danger)] px-3 text-xs font-bold text-white"
+                                >
+                                  Confirm
+                                </button>
+                              ) : (
+                                <button
+                                  type="button"
+                                  onClick={() => setConfirmDeleteId(org.id)}
+                                  className="min-h-[38px] rounded-lg border border-[var(--border-hairline)] px-3 text-xs font-semibold text-[var(--status-danger)] hover:bg-[var(--status-danger)]/10"
+                                  aria-label={`Delete ${org.nameEn}`}
+                                >
+                                  <Trash2 className="h-3.5 w-3.5" />
+                                </button>
+                              )
+                            )}
+                          </div>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+          )}
+
+          {/* TAB 2: GLOBAL APPLICATIONS FEED */}
+          {activeTab === 'feed' && (
+            <div className="space-y-4">
+              <div className="card-surface flex flex-wrap items-center gap-3 p-4">
+                <div className="relative min-w-[220px] flex-1">
+                  <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-[var(--text-muted)]" />
+                  <input
+                    type="text"
+                    value={feedSearch}
+                    onChange={(e) => setFeedSearch(e.target.value)}
+                    placeholder="Filter by App ID, Name, TrxID, Mobile, or Position..."
+                    className="min-h-[40px] w-full rounded-lg border border-[var(--border-hairline)] pl-9 pr-3 text-xs"
+                  />
+                </div>
+                <select
+                  value={feedTenantFilter}
+                  onChange={(e) => setFeedTenantFilter(e.target.value)}
+                  className="min-h-[40px] rounded-lg border border-[var(--border-hairline)] bg-[var(--surface-card)] px-3 text-xs font-medium"
+                >
+                  <option value="all">All Organizations</option>
+                  {orgs.map((o) => (
+                    <option key={o.id} value={String(o.id)}>
+                      {o.nameEn}
+                    </option>
+                  ))}
+                </select>
+                <select
+                  value={feedStatusFilter}
+                  onChange={(e) => setFeedStatusFilter(e.target.value)}
+                  className="min-h-[40px] rounded-lg border border-[var(--border-hairline)] bg-[var(--surface-card)] px-3 text-xs font-medium"
+                >
+                  <option value="all">All Statuses</option>
+                  <option value="submitted_pending">Submitted / Pending</option>
+                  <option value="payment_verifying">Payment Verifying</option>
+                  <option value="verified">Verified</option>
+                  <option value="rejected">Rejected</option>
+                </select>
+              </div>
+
+              <div className="card-surface overflow-x-auto">
+                <table className="w-full min-w-[920px] text-left text-xs">
+                  <thead>
+                    <tr className="border-b border-[var(--border-hairline)] bg-[var(--surface-subtle)] text-[var(--text-muted)]">
+                      <th className="px-4 py-3 font-semibold">Application ID</th>
+                      <th className="px-4 py-3 font-semibold">Organization</th>
+                      <th className="px-4 py-3 font-semibold">Candidate (Masked NID)</th>
+                      <th className="px-4 py-3 font-semibold">Circular</th>
+                      <th className="px-4 py-3 font-semibold">Payment & Fee</th>
+                      <th className="px-4 py-3 font-semibold">Status</th>
+                      <th className="px-4 py-3 font-semibold text-right">Action</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-[var(--border-hairline)]">
+                    {filteredFeed.length === 0 ? (
+                      <tr>
+                        <td colSpan={7} className="px-4 py-8 text-center text-[var(--text-muted)]">
+                          No submitted applications match these filters.
+                        </td>
+                      </tr>
+                    ) : (
+                      filteredFeed.map((app) => (
+                        <tr key={app.id} className="hover:bg-[var(--surface-subtle)]/60">
+                          <td className="px-4 py-3 font-mono-tabular font-bold text-[var(--text-primary)]">
+                            {app.applicationCode || `#${app.id}`}
+                          </td>
+                          <td className="px-4 py-3">
+                            <p className="font-semibold text-[var(--text-primary)]">{app.tenantNameEn}</p>
+                            <p className="font-mono-tabular text-[11px] text-[var(--text-muted)]">
+                              Prefix: {app.tenantPrefix}
+                            </p>
+                          </td>
+                          <td className="px-4 py-3">
+                            <p className="font-semibold text-[var(--text-primary)]">{app.fullName || '—'}</p>
+                            <p className="font-mono-tabular text-[11px] text-[var(--text-muted)]">
+                              NID {app.nid || '—'} · {app.mobile || '—'}
+                            </p>
+                          </td>
+                          <td className="px-4 py-3 text-[var(--text-secondary)]">
+                            {app.jobTitleEn || '—'}
+                          </td>
+                          <td className="px-4 py-3 font-mono-tabular">
+                            <p className="font-semibold text-[var(--text-primary)]">
+                              {app.paymentMethod || '—'} · ৳{app.feeAmount}
+                            </p>
+                            <p className="text-[11px] text-[var(--text-muted)]">
+                              Trx: {app.trxId || '—'}
+                            </p>
+                          </td>
+                          <td className="px-4 py-3">
+                            <span className={`font-bold uppercase ${statusTextColor(app.status)}`}>
+                              {app.status.replace('_', ' ')}
+                            </span>
+                            <p className="text-[11px] text-[var(--text-muted)]">
+                              {app.submittedAt ? String(app.submittedAt).slice(0, 10) : '—'}
+                            </p>
+                          </td>
+                          <td className="px-4 py-3 text-right">
+                            <button
+                              type="button"
+                              onClick={() => onOpenTenantAdmin(app.tenantId)}
+                              className="inline-flex min-h-[34px] items-center gap-1 rounded-lg border border-[var(--border-hairline)] px-2.5 text-[11px] font-semibold text-[var(--brand-navy)] hover:bg-[var(--surface-subtle)] whitespace-nowrap"
+                            >
+                              <SlidersHorizontal className="h-3 w-3" />
+                              <span>Manage Org</span>
+                            </button>
+                          </td>
+                        </tr>
+                      ))
+                    )}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          )}
+
+          {/* TAB 3: SUBSCRIPTION & LICENSING LEDGER */}
+          {activeTab === 'licensing' && (
+            <div className="card-surface overflow-x-auto">
+              <table className="w-full min-w-[920px] text-left text-xs">
+                <thead>
+                  <tr className="border-b border-[var(--border-hairline)] bg-[var(--surface-subtle)] text-[var(--text-muted)]">
+                    <th className="px-4 py-3 font-semibold">Organization</th>
+                    <th className="px-4 py-3 font-semibold">License Status</th>
+                    <th className="px-4 py-3 font-semibold">Expiry Date</th>
+                    <th className="px-4 py-3 font-semibold">Countdown</th>
+                    <th className="px-4 py-3 font-semibold">Usage & Fee Volume</th>
+                    <th className="px-4 py-3 font-semibold text-right">Quick License Actions</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-[var(--border-hairline)]">
+                  {orgs.map((org) => {
+                    const remaining = daysUntil(org.subscriptionExpiry);
+                    const isActive = org.subscriptionStatus === 'Active';
+                    return (
+                      <tr key={org.id} className="hover:bg-[var(--surface-subtle)]/60">
+                        <td className="px-4 py-3.5">
+                          <div className="flex items-center gap-2.5">
+                            <img
+                              src={org.logoUrl}
+                              alt={org.nameEn}
+                              className="h-8 w-8 rounded-lg border border-[var(--border-hairline)] bg-white object-contain p-0.5"
+                            />
+                            <div>
+                              <p className="font-bold text-[var(--text-primary)]">{org.nameEn}</p>
+                              <p className="font-mono-tabular text-[11px] text-[var(--text-muted)]">
+                                {org.adminUsername || 'admin'} · /{org.slug}
+                              </p>
+                            </div>
+                          </div>
+                        </td>
+                        <td className="px-4 py-3.5">
+                          <span
+                            className={`font-bold ${
+                              isActive && remaining >= 0
+                                ? 'text-[var(--status-success)]'
+                                : 'text-[var(--status-danger)]'
+                            }`}
+                          >
+                            {org.subscriptionStatus}
+                          </span>
+                          {org.isActivePublic && (
+                            <p className="text-[11px] font-semibold text-[var(--brand-primary)]">
+                              Active Public Portal
+                            </p>
+                          )}
+                        </td>
+                        <td className="px-4 py-3.5 font-mono-tabular font-semibold text-[var(--text-primary)]">
+                          {org.subscriptionExpiry}
+                        </td>
+                        <td className="px-4 py-3.5 font-mono-tabular">
+                          <span
+                            className={`font-semibold ${
+                              remaining < 0
+                                ? 'text-[var(--status-danger)]'
+                                : remaining <= 30
+                                ? 'text-[var(--status-warning)]'
+                                : 'text-[var(--text-secondary)]'
+                            }`}
+                          >
+                            {remaining < 0 ? `Expired ${Math.abs(remaining)}d ago` : `${remaining} days left`}
+                          </span>
+                        </td>
+                        <td className="px-4 py-3.5 font-mono-tabular text-[var(--text-secondary)]">
+                          {org.applicantCount ?? 0} apps · {org.activeJobCount ?? 0} circulars · ৳
+                          {(org.revenueBdt ?? 0).toLocaleString()}
+                        </td>
+                        <td className="px-4 py-3.5">
+                          <div className="flex flex-wrap justify-end gap-1.5">
+                            <button
+                              type="button"
+                              disabled={busy}
+                              onClick={() =>
+                                handleQuickSubscription(
+                                  org.id,
+                                  { subscriptionStatus: isActive ? 'Suspended' : 'Active' },
+                                  `${org.nameEn} subscription ${isActive ? 'suspended' : 'reactivated'}.`
+                                )
+                              }
+                              className={`min-h-[34px] rounded-lg border px-2.5 text-[11px] font-semibold whitespace-nowrap ${
+                                isActive
+                                  ? 'border-[var(--status-danger)]/40 text-[var(--status-danger)] hover:bg-[var(--status-danger)]/10'
+                                  : 'border-[var(--status-success)]/40 text-[var(--status-success)] hover:bg-[var(--status-success)]/10'
+                              }`}
+                            >
+                              {isActive ? 'Suspend' : 'Activate'}
+                            </button>
+                            <button
+                              type="button"
+                              disabled={busy}
+                              onClick={() => {
+                                const nextExpiry = addDaysToIso(org.subscriptionExpiry, 30);
+                                handleQuickSubscription(
+                                  org.id,
+                                  { subscriptionStatus: 'Active', subscriptionExpiry: nextExpiry },
+                                  `${org.nameEn} extended +30 days to ${nextExpiry}.`
+                                );
+                              }}
+                              className="inline-flex min-h-[34px] items-center gap-1 rounded-lg border border-[var(--border-hairline)] px-2.5 text-[11px] font-semibold text-[var(--text-primary)] hover:bg-[var(--surface-subtle)] whitespace-nowrap"
+                            >
+                              <CalendarPlus className="h-3 w-3" />
+                              <span>+30d</span>
+                            </button>
+                            <button
+                              type="button"
+                              disabled={busy}
+                              onClick={() => {
+                                const nextExpiry = addDaysToIso(org.subscriptionExpiry, 365);
+                                handleQuickSubscription(
+                                  org.id,
+                                  { subscriptionStatus: 'Active', subscriptionExpiry: nextExpiry },
+                                  `${org.nameEn} renewed +1 year to ${nextExpiry}.`
+                                );
+                              }}
+                              className="inline-flex min-h-[34px] items-center gap-1 rounded-lg border border-[var(--border-hairline)] px-2.5 text-[11px] font-semibold text-[var(--brand-primary)] hover:bg-[var(--surface-subtle)] whitespace-nowrap"
+                            >
+                              <CalendarPlus className="h-3 w-3" />
+                              <span>+1 Yr</span>
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => openEditModal(org)}
+                              className="min-h-[34px] rounded-lg border border-[var(--border-hairline)] px-2.5 text-[11px] font-semibold text-[var(--text-secondary)] hover:bg-[var(--surface-subtle)]"
+                            >
+                              Edit
+                            </button>
+                          </div>
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </>
+      )}
+
+      {/* Organization Inspector Modal */}
+      {(inspectorLoading || inspectorData) && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4"
+          role="dialog"
+          aria-modal="true"
+        >
+          <div className="card-surface max-h-[90vh] w-full max-w-4xl overflow-y-auto p-6">
+            {inspectorLoading && !inspectorData ? (
+              <div className="py-12 text-center text-sm text-[var(--text-muted)]">
+                Loading organization overview...
+              </div>
+            ) : (
+              inspectorData && (
+                <div className="space-y-5">
+                  <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[var(--border-hairline)] pb-4">
+                    <div className="flex items-center gap-3">
+                      <img
+                        src={inspectorData.tenant.logoUrl}
+                        alt={inspectorData.tenant.nameEn}
+                        className="h-12 w-12 rounded-xl border border-[var(--border-hairline)] bg-white object-contain p-1"
+                      />
+                      <div>
+                        <h2 className="text-lg font-bold text-[var(--text-primary)]">
+                          {inspectorData.tenant.nameEn}
+                        </h2>
+                        <p className="text-xs text-[var(--text-muted)]">
+                          {inspectorData.tenant.nameBn} · /{inspectorData.tenant.slug} ·{' '}
+                          {inspectorData.tenant.subdomain}
+                        </p>
+                      </div>
+                    </div>
+                    <div className="flex items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const tid = inspectorData.tenant.id;
+                          setInspectorData(null);
+                          onOpenTenantAdmin(tid);
+                        }}
+                        className="btn-primary inline-flex min-h-[40px] items-center gap-1.5 px-4 text-xs"
+                      >
+                        <SlidersHorizontal className="h-3.5 w-3.5" />
+                        <span>Open Org Admin Console</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setInspectorData(null)}
+                        className="min-h-[40px] min-w-[40px] rounded-lg p-2 text-[var(--text-muted)] hover:bg-[var(--surface-subtle)]"
+                      >
+                        <X className="h-5 w-5" />
+                      </button>
+                    </div>
+                  </div>
+
+                  {/* Summary Stats */}
+                  <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
+                    <div className="rounded-lg border border-[var(--border-hairline)] p-3">
+                      <p className="text-[11px] font-semibold text-[var(--text-muted)]">Total Apps</p>
+                      <p className="mt-1 font-mono-tabular text-xl font-bold">
+                        {inspectorData.summary.totalApps}
+                      </p>
+                    </div>
+                    <div className="rounded-lg border border-[var(--border-hairline)] p-3">
+                      <p className="text-[11px] font-semibold text-[var(--text-muted)]">Verified</p>
+                      <p className="mt-1 font-mono-tabular text-xl font-bold text-[var(--status-success)]">
+                        {inspectorData.summary.verifiedApps}
+                      </p>
+                    </div>
+                    <div className="rounded-lg border border-[var(--border-hairline)] p-3">
+                      <p className="text-[11px] font-semibold text-[var(--text-muted)]">Pending Review</p>
+                      <p className="mt-1 font-mono-tabular text-xl font-bold text-[var(--status-warning)]">
+                        {inspectorData.summary.pendingApps}
+                      </p>
+                    </div>
+                    <div className="rounded-lg border border-[var(--border-hairline)] p-3">
+                      <p className="text-[11px] font-semibold text-[var(--text-muted)]">Rejected</p>
+                      <p className="mt-1 font-mono-tabular text-xl font-bold text-[var(--status-danger)]">
+                        {inspectorData.summary.rejectedApps}
+                      </p>
+                    </div>
+                  </div>
+
+                  {/* Payment Gateways */}
+                  <div>
+                    <h3 className="mb-2 text-xs font-bold uppercase tracking-wider text-[var(--text-muted)]">
+                      Configured Payment Gateways ({inspectorData.gateways.length})
+                    </h3>
+                    <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                      {inspectorData.gateways.map((gw, idx) => (
+                        <div
+                          key={gw.id || idx}
+                          className="flex items-center justify-between rounded-lg border border-[var(--border-hairline)] px-3.5 py-2.5 text-xs"
+                        >
+                          <div>
+                            <p className="font-bold text-[var(--text-primary)]">{gw.method}</p>
+                            <p className="text-[11px] text-[var(--text-muted)]">{gw.accountType}</p>
+                          </div>
+                          <div className="text-right font-mono-tabular">
+                            <p className="font-semibold text-[var(--text-primary)]">{gw.accountNumber}</p>
+                            <p
+                              className={`text-[11px] font-semibold ${
+                                gw.isActive !== false
+                                  ? 'text-[var(--status-success)]'
+                                  : 'text-[var(--text-muted)]'
+                              }`}
+                            >
+                              {gw.isActive !== false ? 'Active' : 'Disabled'}
+                            </p>
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+
+                  {/* Job Circulars */}
+                  <div>
+                    <h3 className="mb-2 text-xs font-bold uppercase tracking-wider text-[var(--text-muted)]">
+                      Circulars ({inspectorData.jobs.length})
+                    </h3>
+                    <div className="overflow-x-auto rounded-lg border border-[var(--border-hairline)]">
+                      <table className="w-full text-left text-xs">
+                        <thead>
+                          <tr className="border-b border-[var(--border-hairline)] bg-[var(--surface-subtle)] text-[var(--text-muted)]">
+                            <th className="px-3 py-2 font-semibold">Code</th>
+                            <th className="px-3 py-2 font-semibold">Position</th>
+                            <th className="px-3 py-2 font-semibold">Vacancies</th>
+                            <th className="px-3 py-2 font-semibold">Applicants</th>
+                            <th className="px-3 py-2 font-semibold">Deadline</th>
+                            <th className="px-3 py-2 font-semibold">Status</th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-[var(--border-hairline)]">
+                          {inspectorData.jobs.map((j) => (
+                            <tr key={j.id}>
+                              <td className="px-3 py-2 font-mono-tabular font-semibold">{j.code}</td>
+                              <td className="px-3 py-2 font-medium">{j.titleEn}</td>
+                              <td className="px-3 py-2 font-mono-tabular">{j.vacancies}</td>
+                              <td className="px-3 py-2 font-mono-tabular font-bold">{j.applicantCount}</td>
+                              <td className="px-3 py-2 font-mono-tabular">{j.deadlineDate}</td>
+                              <td className="px-3 py-2 font-semibold">
+                                {j.isActive ? (
+                                  <span className="text-[var(--status-success)]">Open</span>
+                                ) : (
+                                  <span className="text-[var(--text-muted)]">Closed</span>
+                                )}
+                              </td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                  </div>
+
+                  {/* Recent Applicants */}
+                  <div>
+                    <h3 className="mb-2 text-xs font-bold uppercase tracking-wider text-[var(--text-muted)]">
+                      Recent Applicants (Last {inspectorData.recentApps.length})
+                    </h3>
+                    <div className="overflow-x-auto rounded-lg border border-[var(--border-hairline)]">
+                      <table className="w-full text-left text-xs">
+                        <thead>
+                          <tr className="border-b border-[var(--border-hairline)] bg-[var(--surface-subtle)] text-[var(--text-muted)]">
+                            <th className="px-3 py-2 font-semibold">App ID</th>
+                            <th className="px-3 py-2 font-semibold">Name</th>
+                            <th className="px-3 py-2 font-semibold">Masked NID</th>
+                            <th className="px-3 py-2 font-semibold">Payment / TrxID</th>
+                            <th className="px-3 py-2 font-semibold">Status</th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-[var(--border-hairline)]">
+                          {inspectorData.recentApps.length === 0 ? (
+                            <tr>
+                              <td colSpan={5} className="px-3 py-4 text-center text-[var(--text-muted)]">
+                                No applications yet.
+                              </td>
+                            </tr>
+                          ) : (
+                            inspectorData.recentApps.map((a) => (
+                              <tr key={a.id}>
+                                <td className="px-3 py-2 font-mono-tabular font-semibold">
+                                  {a.applicationCode || `Draft #${a.id}`}
+                                </td>
+                                <td className="px-3 py-2">{a.fullName || '—'}</td>
+                                <td className="px-3 py-2 font-mono-tabular">{a.nid || '—'}</td>
+                                <td className="px-3 py-2 font-mono-tabular">
+                                  {a.paymentMethod || '—'} {a.trxId ? `· ${a.trxId}` : ''}
+                                </td>
+                                <td className={`px-3 py-2 font-bold uppercase ${statusTextColor(a.status)}`}>
+                                  {a.status.replace('_', ' ')}
+                                </td>
+                              </tr>
+                            ))
+                          )}
+                        </tbody>
+                      </table>
+                    </div>
+                  </div>
+                </div>
+              )
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* Create / Edit Client Organization Modal */}
+      {modalOpen && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4"
+          role="dialog"
+          aria-modal="true"
+        >
+          <div className="card-surface max-h-[92vh] w-full max-w-3xl overflow-y-auto p-6">
+            <div className="flex items-center justify-between border-b border-[var(--border-hairline)] pb-3">
+              <div className="flex items-center gap-2">
+                <Building2 className="h-5 w-5 text-[var(--brand-primary)]" />
+                <h2 className="text-lg font-bold text-[var(--text-primary)]">
+                  {form.id ? 'Edit Client Organization & License' : 'Provision New Client Organization'}
+                </h2>
+              </div>
+              <button
+                type="button"
+                onClick={() => setModalOpen(false)}
+                className="min-h-[40px] min-w-[40px] rounded-lg p-2 text-[var(--text-muted)] hover:bg-[var(--surface-subtle)]"
+              >
+                <X className="h-5 w-5" />
+              </button>
+            </div>
+
+            <form onSubmit={handleSaveOrg} className="mt-4 space-y-5">
+              {/* Section 1: Identity & Routing */}
+              <div className="space-y-3">
+                <p className="text-xs font-bold uppercase tracking-wider text-[var(--text-muted)]">
+                  1. Identity & Routing
+                </p>
+                <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                  <div>
+                    <label className="mb-1 block text-xs font-semibold text-[var(--text-muted)]">
+                      Name (English) *
+                    </label>
+                    <input
+                      type="text"
+                      required
+                      value={form.nameEn}
+                      onChange={(e) => setForm({ ...form, nameEn: e.target.value })}
+                      className="min-h-[42px] w-full rounded-lg border border-[var(--border-hairline)] px-3 text-sm"
+                    />
+                  </div>
+                  <div>
+                    <label className="mb-1 block text-xs font-semibold text-[var(--text-muted)]">
+                      Name (বাংলা) *
+                    </label>
+                    <input
+                      type="text"
+                      required
+                      value={form.nameBn}
+                      onChange={(e) => setForm({ ...form, nameBn: e.target.value })}
+                      className="min-h-[42px] w-full rounded-lg border border-[var(--border-hairline)] px-3 text-sm"
+                    />
+                  </div>
+                  <div>
+                    <label className="mb-1 block text-xs font-semibold text-[var(--text-muted)]">
+                      URL Slug (e.g. xyz-corp) *
+                    </label>
+                    <input
+                      type="text"
+                      required
+                      value={form.slug}
+                      onChange={(e) =>
+                        setForm({
+                          ...form,
+                          slug: e.target.value.toLowerCase().replace(/[^a-z0-9-]/g, ''),
+                        })
+                      }
+                      className="min-h-[42px] w-full rounded-lg border border-[var(--border-hairline)] px-3 font-mono-tabular text-sm"
+                    />
+                  </div>
+                  <div>
+                    <label className="mb-1 block text-xs font-semibold text-[var(--text-muted)]">
+                      Subdomain *
+                    </label>
+                    <input
+                      type="text"
+                      required
+                      value={form.subdomain}
+                      onChange={(e) => setForm({ ...form, subdomain: e.target.value })}
+                      className="min-h-[42px] w-full rounded-lg border border-[var(--border-hairline)] px-3 font-mono-tabular text-sm"
+                    />
+                  </div>
+                  <div>
+                    <label className="mb-1 block text-xs font-semibold text-[var(--text-muted)]">
+                      Tagline (English) *
+                    </label>
+                    <input
+                      type="text"
+                      required
+                      value={form.taglineEn}
+                      onChange={(e) => setForm({ ...form, taglineEn: e.target.value })}
+                      className="min-h-[42px] w-full rounded-lg border border-[var(--border-hairline)] px-3 text-sm"
+                    />
+                  </div>
+                  <div>
+                    <label className="mb-1 block text-xs font-semibold text-[var(--text-muted)]">
+                      Tagline (বাংলা) *
+                    </label>
+                    <input
+                      type="text"
+                      required
+                      value={form.taglineBn}
+                      onChange={(e) => setForm({ ...form, taglineBn: e.target.value })}
+                      className="min-h-[42px] w-full rounded-lg border border-[var(--border-hairline)] px-3 text-sm"
+                    />
+                  </div>
+                </div>
+              </div>
+
+              {/* Section 2: Branding, Assets & Theme */}
+              <div className="space-y-3 border-t border-[var(--border-hairline)] pt-4">
+                <p className="text-xs font-bold uppercase tracking-wider text-[var(--text-muted)]">
+                  2. Branding, Visual Assets & Theme Colors
+                </p>
+                <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                  <div>
+                    <label className="mb-1 block text-xs font-semibold text-[var(--text-muted)]">
+                      Organization Logo
+                    </label>
+                    <div className="flex items-center gap-3">
+                      <img
+                        src={form.logoUrl}
+                        alt="Logo"
+                        className="h-11 w-11 rounded-lg border border-[var(--border-hairline)] object-contain"
+                      />
+                      <label className="inline-flex min-h-[38px] cursor-pointer items-center gap-1.5 rounded-lg border border-[var(--border-hairline)] px-3 text-xs font-semibold hover:bg-[var(--surface-subtle)]">
+                        <Upload className="h-3.5 w-3.5" />
+                        <span>Upload Logo</span>
+                        <input
+                          type="file"
+                          accept="image/png,image/jpeg,image/webp"
+                          onChange={(e) => {
+                            const f = e.target.files?.[0];
+                            if (f) handleImageUpload('logoUrl', f);
+                          }}
+                          className="sr-only"
+                        />
+                      </label>
+                    </div>
+                  </div>
+                  <div>
+                    <label className="mb-1 block text-xs font-semibold text-[var(--text-muted)]">
+                      Hero Cover Image
+                    </label>
+                    <div className="flex items-center gap-3">
+                      <img
+                        src={form.coverImageUrl}
+                        alt="Cover"
+                        className="h-11 w-16 rounded-lg border border-[var(--border-hairline)] object-cover"
+                      />
+                      <label className="inline-flex min-h-[38px] cursor-pointer items-center gap-1.5 rounded-lg border border-[var(--border-hairline)] px-3 text-xs font-semibold hover:bg-[var(--surface-subtle)]">
+                        <Upload className="h-3.5 w-3.5" />
+                        <span>Upload Cover</span>
+                        <input
+                          type="file"
+                          accept="image/png,image/jpeg,image/webp"
+                          onChange={(e) => {
+                            const f = e.target.files?.[0];
+                            if (f) handleImageUpload('coverImageUrl', f);
+                          }}
+                          className="sr-only"
+                        />
+                      </label>
+                    </div>
+                  </div>
+                  <div>
+                    <label className="mb-1 block text-xs font-semibold text-[var(--text-muted)]">
+                      Primary Accent Color
+                    </label>
+                    <div className="flex items-center gap-2">
+                      <input
+                        type="color"
+                        value={form.primaryColor}
+                        onChange={(e) => setForm({ ...form, primaryColor: e.target.value })}
+                        className="h-[42px] w-14 cursor-pointer rounded-lg border border-[var(--border-hairline)] p-1"
+                      />
+                      <input
+                        type="text"
+                        value={form.primaryColor}
+                        onChange={(e) => setForm({ ...form, primaryColor: e.target.value })}
+                        className="min-h-[42px] flex-1 rounded-lg border border-[var(--border-hairline)] px-3 font-mono-tabular text-sm"
+                      />
+                    </div>
+                  </div>
+                  <div>
+                    <label className="mb-1 block text-xs font-semibold text-[var(--text-muted)]">
+                      Secondary Navy / Dark Color
+                    </label>
+                    <div className="flex items-center gap-2">
+                      <input
+                        type="color"
+                        value={form.navyColor}
+                        onChange={(e) => setForm({ ...form, navyColor: e.target.value })}
+                        className="h-[42px] w-14 cursor-pointer rounded-lg border border-[var(--border-hairline)] p-1"
+                      />
+                      <input
+                        type="text"
+                        value={form.navyColor}
+                        onChange={(e) => setForm({ ...form, navyColor: e.target.value })}
+                        className="min-h-[42px] flex-1 rounded-lg border border-[var(--border-hairline)] px-3 font-mono-tabular text-sm"
+                      />
+                    </div>
+                  </div>
+                </div>
+              </div>
+
+              {/* Section 3: Contact & Recruitment Defaults */}
+              <div className="space-y-3 border-t border-[var(--border-hairline)] pt-4">
+                <p className="text-xs font-bold uppercase tracking-wider text-[var(--text-muted)]">
+                  3. Helpline & Recruitment Parameters
+                </p>
+                <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+                  <div>
+                    <label className="mb-1 block text-xs font-semibold text-[var(--text-muted)]">
+                      Helpline Phone *
+                    </label>
+                    <input
+                      type="text"
+                      required
+                      value={form.helplinePhone}
+                      onChange={(e) => setForm({ ...form, helplinePhone: e.target.value })}
+                      className="min-h-[42px] w-full rounded-lg border border-[var(--border-hairline)] px-3 font-mono-tabular text-sm"
+                    />
+                  </div>
+                  <div>
+                    <label className="mb-1 block text-xs font-semibold text-[var(--text-muted)]">
+                      Helpline Email *
+                    </label>
+                    <input
+                      type="email"
+                      required
+                      value={form.helplineEmail}
+                      onChange={(e) => setForm({ ...form, helplineEmail: e.target.value })}
+                      className="min-h-[42px] w-full rounded-lg border border-[var(--border-hairline)] px-3 text-sm"
+                    />
+                  </div>
+                  <div>
+                    <label className="mb-1 block text-xs font-semibold text-[var(--text-muted)]">
+                      Default Deadline Days *
+                    </label>
+                    <input
+                      type="number"
+                      min={1}
+                      max={180}
+                      required
+                      value={form.deadlineDays}
+                      onChange={(e) => setForm({ ...form, deadlineDays: Number(e.target.value) })}
+                      className="min-h-[42px] w-full rounded-lg border border-[var(--border-hairline)] px-3 font-mono-tabular text-sm"
+                    />
+                  </div>
+                </div>
+                <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                  <div>
+                    <label className="mb-1 block text-xs font-semibold text-[var(--text-muted)]">
+                      Head Office Address *
+                    </label>
+                    <input
+                      type="text"
+                      required
+                      value={form.address}
+                      onChange={(e) => setForm({ ...form, address: e.target.value })}
+                      className="min-h-[42px] w-full rounded-lg border border-[var(--border-hairline)] px-3 text-sm"
+                    />
+                  </div>
+                  <div>
+                    <label className="mb-1 block text-xs font-semibold text-[var(--text-muted)]">
+                      ID Prefix & Fee (BDT)
+                    </label>
+                    <div className="grid grid-cols-2 gap-2">
+                      <input
+                        type="text"
+                        required
+                        maxLength={6}
+                        value={form.idPrefix}
+                        onChange={(e) =>
+                          setForm({ ...form, idPrefix: e.target.value.toUpperCase() })
+                        }
+                        className="min-h-[42px] rounded-lg border border-[var(--border-hairline)] px-2 font-mono-tabular text-sm uppercase"
+                      />
+                      <input
+                        type="number"
+                        required
+                        value={form.feeAmount}
+                        onChange={(e) =>
+                          setForm({ ...form, feeAmount: Number(e.target.value) })
+                        }
+                        className="min-h-[42px] rounded-lg border border-[var(--border-hairline)] px-2 font-mono-tabular text-sm"
+                      />
+                    </div>
+                  </div>
+                  <div>
+                    <label className="mb-1 block text-xs font-semibold text-[var(--text-muted)]">
+                      Contact Window Notice (English) *
+                    </label>
+                    <input
+                      type="text"
+                      required
+                      value={form.contactWindowEn}
+                      onChange={(e) => setForm({ ...form, contactWindowEn: e.target.value })}
+                      className="min-h-[42px] w-full rounded-lg border border-[var(--border-hairline)] px-3 text-sm"
+                    />
+                  </div>
+                  <div>
+                    <label className="mb-1 block text-xs font-semibold text-[var(--text-muted)]">
+                      Contact Window Notice (বাংলা) *
+                    </label>
+                    <input
+                      type="text"
+                      required
+                      value={form.contactWindowBn}
+                      onChange={(e) => setForm({ ...form, contactWindowBn: e.target.value })}
+                      className="min-h-[42px] w-full rounded-lg border border-[var(--border-hairline)] px-3 text-sm"
+                    />
+                  </div>
+                </div>
+              </div>
+
+              {/* Section 4: Subscription & Client Admin Credentials */}
+              <div className="space-y-3 border-t border-[var(--border-hairline)] pt-4">
+                <p className="text-xs font-bold uppercase tracking-wider text-[var(--text-muted)]">
+                  4. Subscription Licensing & Client Admin Credentials
+                </p>
+                <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                  <div>
+                    <label className="mb-1 block text-xs font-semibold text-[var(--text-muted)]">
+                      Subscription Status
+                    </label>
+                    <select
+                      value={form.subscriptionStatus}
+                      onChange={(e) =>
+                        setForm({
+                          ...form,
+                          subscriptionStatus: e.target.value as 'Active' | 'Suspended',
+                        })
+                      }
+                      className="min-h-[42px] w-full rounded-lg border border-[var(--border-hairline)] bg-[var(--surface-card)] px-3 text-sm"
+                    >
+                      <option value="Active">Active</option>
+                      <option value="Suspended">Suspended</option>
+                    </select>
+                  </div>
+                  <div>
+                    <label className="mb-1 block text-xs font-semibold text-[var(--text-muted)]">
+                      Subscription Expiry Date *
+                    </label>
+                    <input
+                      type="date"
+                      required
+                      value={form.subscriptionExpiry}
+                      onChange={(e) => setForm({ ...form, subscriptionExpiry: e.target.value })}
+                      className="min-h-[42px] w-full rounded-lg border border-[var(--border-hairline)] px-3 font-mono-tabular text-sm"
+                    />
+                  </div>
+                  <div>
+                    <label className="mb-1 block text-xs font-semibold text-[var(--text-muted)]">
+                      Client Admin Username *
+                    </label>
+                    <input
+                      type="text"
+                      required
+                      value={form.adminUsername}
+                      onChange={(e) => setForm({ ...form, adminUsername: e.target.value })}
+                      className="min-h-[42px] w-full rounded-lg border border-[var(--border-hairline)] px-3 font-mono-tabular text-sm"
+                    />
+                  </div>
+                  <div>
+                    <label className="mb-1 block text-xs font-semibold text-[var(--text-muted)]">
+                      {form.id ? 'Reset Admin Password (optional)' : 'Client Admin Password *'}
+                    </label>
+                    <input
+                      type="password"
+                      required={!form.id}
+                      placeholder={form.id ? 'Leave blank to keep existing' : 'Min 4 characters'}
+                      value={form.adminPassword}
+                      onChange={(e) => setForm({ ...form, adminPassword: e.target.value })}
+                      className="min-h-[42px] w-full rounded-lg border border-[var(--border-hairline)] px-3 text-sm"
+                    />
+                  </div>
+                </div>
+
+                <label className="flex min-h-[42px] cursor-pointer items-center gap-2.5 rounded-lg border border-[var(--border-hairline)] px-3 text-xs font-semibold">
+                  <input
+                    type="checkbox"
+                    checked={form.isActivePublic}
+                    onChange={(e) => setForm({ ...form, isActivePublic: e.target.checked })}
+                    className="h-4 w-4 accent-[var(--brand-primary)]"
+                  />
+                  <span>Set immediately as Active Public Portal on homepage (/)</span>
+                </label>
+              </div>
+
+              <div className="flex justify-end gap-2 border-t border-[var(--border-hairline)] pt-4">
+                <button
+                  type="button"
+                  onClick={() => setModalOpen(false)}
+                  className="min-h-[42px] rounded-lg border border-[var(--border-hairline)] px-4 text-xs font-semibold"
+                >
+                  Cancel
+                </button>
+                <button type="submit" disabled={busy} className="btn-primary px-6 text-xs">
+                  {busy ? 'Saving...' : form.id ? 'Update Organization' : 'Create Organization'}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* MongoDB Atlas Connection & Guide Dialog */}
+      <MongoConnectDialog
+        open={mongoDialogOpen}
+        onClose={() => setMongoDialogOpen(false)}
+        lang={lang}
+        token={token}
+        scope="platform"
+        onStatusChanged={setMongoStatus}
+      />
+    </div>
+  );
+};

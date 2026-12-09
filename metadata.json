@@ -1,0 +1,6 @@
+{
+  "name": "BanglaBank Careers — Multi-Tenant Job Application SaaS",
+  "description": "White-label multi-tenant bank recruitment portal with a 6-step bilingual application wizard, TrxID payment verification gate, PDF registration card with QR status tracking, and role-guarded admin console.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

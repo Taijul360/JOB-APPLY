@@ -1,0 +1,590 @@
+import React, { useCallback, useEffect, useState } from 'react';
+import {
+  AlertCircle,
+  CheckCircle2,
+  Database,
+  Eye,
+  EyeOff,
+  HelpCircle,
+  Loader2,
+  RefreshCw,
+  ShieldCheck,
+  Trash2,
+  X,
+} from 'lucide-react';
+import type { Lang, MongoIntegrationStatus } from '../shared/types';
+
+interface MongoConnectDialogProps {
+  open: boolean;
+  onClose: () => void;
+  lang: Lang;
+  token: string;
+  scope: 'platform' | 'tenant';
+  tenantId?: number;
+  organizationName?: string;
+  onStatusChanged?: (status: MongoIntegrationStatus) => void;
+}
+
+export const MongoConnectDialog: React.FC<MongoConnectDialogProps> = ({
+  open,
+  onClose,
+  lang,
+  token,
+  scope,
+  tenantId,
+  organizationName,
+  onStatusChanged,
+}) => {
+  const isBn = lang === 'bn';
+  const baseEndpoint =
+    scope === 'platform'
+      ? '/api/super-admin/integrations/mongodb'
+      : '/api/admin/integrations/mongodb';
+
+  const [statusData, setStatusData] = useState<MongoIntegrationStatus | null>(null);
+  const [loading, setLoading] = useState(false);
+  const [busyAction, setBusyAction] = useState<'test' | 'save' | 'sync' | 'delete' | null>(null);
+
+  const [uri, setUri] = useState('');
+  const [showUri, setShowUri] = useState(false);
+  const [databaseName, setDatabaseName] = useState(
+    scope === 'platform' ? 'banglabank_recruitment' : `org_${tenantId || 1}_recruitment`
+  );
+  const [collectionPrefix, setCollectionPrefix] = useState('');
+  const [autoSync, setAutoSync] = useState(true);
+  const [syncOnSave, setSyncOnSave] = useState(true);
+  const [confirmDisconnect, setConfirmDisconnect] = useState(false);
+  const [showGuide, setShowGuide] = useState(true);
+
+  const [feedback, setFeedback] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
+
+  const loadStatus = useCallback(async () => {
+    setLoading(true);
+    setFeedback(null);
+    try {
+      const url =
+        scope === 'tenant' && tenantId
+          ? `${baseEndpoint}?tenantId=${tenantId}`
+          : baseEndpoint;
+      const res = await fetch(url, {
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      if (res.ok) {
+        const data = await res.json();
+        const info = data.integration as MongoIntegrationStatus;
+        setStatusData(info);
+        setDatabaseName(info.databaseName);
+        setCollectionPrefix(info.collectionPrefix || '');
+        setAutoSync(info.autoSync);
+        setUri('');
+        onStatusChanged?.(info);
+      }
+    } finally {
+      setLoading(false);
+    }
+  }, [baseEndpoint, onStatusChanged, scope, tenantId, token]);
+
+  useEffect(() => {
+    if (open) {
+      loadStatus();
+    }
+  }, [open, loadStatus]);
+
+  if (!open) return null;
+
+  const handleTest = async () => {
+    setBusyAction('test');
+    setFeedback(null);
+    try {
+      const res = await fetch(`${baseEndpoint}/test`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({
+          uri: uri.trim(),
+          databaseName: databaseName.trim(),
+          collectionPrefix: collectionPrefix.trim(),
+          autoSync,
+          ...(scope === 'tenant' && tenantId ? { tenantId } : {}),
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok || !data.ok) {
+        setFeedback({
+          type: 'err',
+          text: data.error || 'Connection test failed.',
+        });
+      } else {
+        setFeedback({
+          type: 'ok',
+          text: isBn
+            ? `সফলভাবে MongoDB ক্লাস্টারে কানেক্ট হয়েছে! (${data.latencyMs}ms · ${data.collectionsCount}টি কালেকশন)`
+            : `Connected to MongoDB cluster successfully! (${data.latencyMs}ms · ${data.collectionsCount} collections found)`,
+        });
+      }
+    } catch {
+      setFeedback({ type: 'err', text: 'Network error while testing MongoDB.' });
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const handleSave = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setBusyAction('save');
+    setFeedback(null);
+    try {
+      const res = await fetch(`${baseEndpoint}/save`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({
+          uri: uri.trim(),
+          databaseName: databaseName.trim(),
+          collectionPrefix: collectionPrefix.trim(),
+          autoSync,
+          syncNow: syncOnSave,
+          ...(scope === 'tenant' && tenantId ? { tenantId } : {}),
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        setFeedback({ type: 'err', text: data.error || 'Failed to save MongoDB connection.' });
+      } else {
+        const info = data.integration as MongoIntegrationStatus;
+        setStatusData(info);
+        setUri('');
+        onStatusChanged?.(info);
+        const syncedMsg = data.syncStats
+          ? isBn
+            ? ` ও ${data.syncStats.applicationsSynced}টি আবেদন সিঙ্ক হয়েছে।`
+            : ` & synced ${data.syncStats.applicationsSynced} applications.`
+          : '.';
+        setFeedback({
+          type: 'ok',
+          text: isBn
+            ? `MongoDB সংযোগ এনক্রিপ্ট করে সংরক্ষণ করা হয়েছে (${data.latencyMs}ms)${syncedMsg}`
+            : `MongoDB connected & URI encrypted at rest (${data.latencyMs}ms)${syncedMsg}`,
+        });
+      }
+    } catch {
+      setFeedback({ type: 'err', text: 'Network error while saving MongoDB connection.' });
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const handleSyncNow = async () => {
+    setBusyAction('sync');
+    setFeedback(null);
+    try {
+      const res = await fetch(`${baseEndpoint}/sync`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify(scope === 'tenant' && tenantId ? { tenantId } : {}),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        setFeedback({ type: 'err', text: data.error || 'Sync failed.' });
+      } else {
+        if (data.integration) {
+          setStatusData(data.integration);
+          onStatusChanged?.(data.integration);
+        }
+        const s = data.syncStats;
+        setFeedback({
+          type: 'ok',
+          text: isBn
+            ? `সিঙ্ক সম্পন্ন: ${s.tenantsSynced}টি প্রতিষ্ঠান, ${s.jobsSynced}টি সার্কুলার এবং ${s.applicationsSynced}টি আবেদন MongoDB-তে আপডেট হয়েছে।`
+            : `Sync complete: ${s.tenantsSynced} org(s), ${s.jobsSynced} circulars, and ${s.applicationsSynced} applications upserted to MongoDB.`,
+        });
+      }
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const handleDisconnect = async () => {
+    setBusyAction('delete');
+    setFeedback(null);
+    try {
+      const url =
+        scope === 'tenant' && tenantId
+          ? `${baseEndpoint}?tenantId=${tenantId}`
+          : baseEndpoint;
+      const res = await fetch(url, {
+        method: 'DELETE',
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      if (res.ok) {
+        const data = await res.json();
+        setStatusData(data.integration);
+        setConfirmDisconnect(false);
+        setUri('');
+        onStatusChanged?.(data.integration);
+        setFeedback({
+          type: 'ok',
+          text: isBn ? 'MongoDB সংযোগ বিচ্ছিন্ন করা হয়েছে।' : 'MongoDB connection removed.',
+        });
+      }
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  return (
+    <div
+      className="fixed inset-0 z-50 flex items-center justify-center bg-black/65 p-4"
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby="mongo-dialog-title"
+    >
+      <div className="card-surface max-h-[92vh] w-full max-w-4xl overflow-y-auto p-6">
+        {/* Header */}
+        <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[var(--border-hairline)] pb-4">
+          <div className="flex items-center gap-3">
+            <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-[#00684A] text-white">
+              <Database className="h-5 w-5" />
+            </div>
+            <div>
+              <h2 id="mongo-dialog-title" className="text-lg font-bold text-[var(--text-primary)]">
+                {isBn
+                  ? 'MongoDB Atlas কানেকশন ও ডাটা সিঙ্ক'
+                  : 'MongoDB Atlas Connection & Sync'}
+              </h2>
+              <p className="text-xs text-[var(--text-muted)]">
+                {scope === 'platform'
+                  ? isBn
+                    ? 'সুপার অ্যাডমিন · পুরো SaaS প্ল্যাটফর্মের ডাটা MongoDB-তে কানেক্ট করুন'
+                    : 'Super Admin · Connect & mirror all SaaS organizations, circulars & applications'
+                  : `${organizationName || 'Organization'} · ${
+                      isBn
+                        ? 'শুধু এই প্রতিষ্ঠানের ডাটা MongoDB-তে সিঙ্ক করুন'
+                        : 'Organization-scoped circulars & applicants mirror'
+                    }`}
+              </p>
+            </div>
+          </div>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={() => setShowGuide((v) => !v)}
+              className="inline-flex min-h-[38px] items-center gap-1.5 rounded-lg border border-[var(--border-hairline)] px-3 text-xs font-semibold text-[var(--text-secondary)] hover:bg-[var(--surface-subtle)]"
+            >
+              <HelpCircle className="h-3.5 w-3.5" />
+              <span>{showGuide ? (isBn ? 'গাইড লুকান' : 'Hide Guide') : isBn ? 'সহজ গাইডলাইন' : 'Step-by-Step Guide'}</span>
+            </button>
+            <button
+              type="button"
+              onClick={onClose}
+              className="min-h-[40px] min-w-[40px] rounded-lg p-2 text-[var(--text-muted)] hover:bg-[var(--surface-subtle)]"
+              aria-label="Close"
+            >
+              <X className="h-5 w-5" />
+            </button>
+          </div>
+        </div>
+
+        {/* Current Connection Status */}
+        <div className="mt-4 rounded-xl border border-[var(--border-hairline)] bg-[var(--surface-subtle)] p-4">
+          {loading ? (
+            <div className="flex items-center gap-2 text-xs text-[var(--text-muted)]">
+              <Loader2 className="h-4 w-4 animate-spin" />
+              <span>Checking MongoDB connection status...</span>
+            </div>
+          ) : statusData?.configured ? (
+            <div className="flex flex-wrap items-center justify-between gap-3 text-xs">
+              <div className="space-y-1">
+                <div className="flex items-center gap-2">
+                  {statusData.status === 'connected' ? (
+                    <CheckCircle2 className="h-4 w-4 text-[var(--status-success)]" />
+                  ) : (
+                    <AlertCircle className="h-4 w-4 text-[var(--status-danger)]" />
+                  )}
+                  <span className="font-bold text-[var(--text-primary)]">
+                    {statusData.status === 'connected'
+                      ? isBn
+                        ? 'MongoDB সংযুক্ত আছে'
+                        : 'Connected to MongoDB'
+                      : isBn
+                      ? 'সংযোগে সমস্যা হয়েছে'
+                      : 'Connection Attention Needed'}
+                  </span>
+                  <span className="font-mono-tabular text-[var(--text-muted)]">
+                    · DB: {statusData.databaseName}
+                  </span>
+                </div>
+                <p className="font-mono-tabular text-[11px] text-[var(--text-secondary)]">
+                  URI: {statusData.maskedUri}
+                </p>
+                {statusData.lastSyncSummary && (
+                  <p className="font-mono-tabular text-[11px] text-[var(--text-muted)]">
+                    Last Sync: {statusData.lastSyncSummary.tenantsSynced} orgs ·{' '}
+                    {statusData.lastSyncSummary.jobsSynced} circulars ·{' '}
+                    {statusData.lastSyncSummary.applicationsSynced} applications
+                    {statusData.lastSyncedAt
+                      ? ` (${new Date(statusData.lastSyncedAt).toLocaleString()})`
+                      : ''}
+                  </p>
+                )}
+                {statusData.lastError && (
+                  <p className="text-[11px] font-medium text-[var(--status-danger)]">
+                    {statusData.lastError}
+                  </p>
+                )}
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  disabled={busyAction !== null}
+                  onClick={handleSyncNow}
+                  className="inline-flex min-h-[38px] items-center gap-1.5 rounded-lg bg-[#00684A] px-3.5 text-xs font-semibold text-white hover:opacity-90 disabled:opacity-50"
+                >
+                  {busyAction === 'sync' ? (
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  ) : (
+                    <RefreshCw className="h-3.5 w-3.5" />
+                  )}
+                  <span>{isBn ? 'এখনই ডাটা সিঙ্ক করুন' : 'Sync Data Now'}</span>
+                </button>
+
+                {statusData.source === 'database' && (
+                  confirmDisconnect ? (
+                    <button
+                      type="button"
+                      disabled={busyAction !== null}
+                      onClick={handleDisconnect}
+                      className="min-h-[38px] rounded-lg bg-[var(--status-danger)] px-3 text-xs font-bold text-white"
+                    >
+                      {isBn ? 'নিশ্চিত বিচ্ছিন্ন করুন' : 'Confirm Disconnect'}
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={() => setConfirmDisconnect(true)}
+                      className="inline-flex min-h-[38px] items-center gap-1 rounded-lg border border-[var(--border-hairline)] px-3 text-xs font-semibold text-[var(--status-danger)] hover:bg-[var(--status-danger)]/10"
+                    >
+                      <Trash2 className="h-3.5 w-3.5" />
+                      <span>{isBn ? 'বিচ্ছিন্ন' : 'Disconnect'}</span>
+                    </button>
+                  )
+                )}
+              </div>
+            </div>
+          ) : (
+            <div className="flex items-center gap-2 text-xs text-[var(--text-secondary)]">
+              <Database className="h-4 w-4 text-[var(--text-muted)]" />
+              <span>
+                {isBn
+                  ? 'এখনো কোনো MongoDB URI কানেক্ট করা হয়নি। নিচের বক্সে আপনার MongoDB Atlas Connection String বসিয়ে খুব সহজেই কানেক্ট করুন।'
+                  : 'No MongoDB cluster connected yet. Paste your MongoDB Atlas URI below and click Test & Connect.'}
+              </span>
+            </div>
+          )}
+        </div>
+
+        {/* Feedback Banner */}
+        {feedback && (
+          <div
+            className={`mt-4 rounded-xl border px-4 py-3 text-xs font-medium ${
+              feedback.type === 'ok'
+                ? 'border-[var(--status-success)]/40 bg-[var(--status-success)]/10 text-[var(--status-success)]'
+                : 'border-[var(--status-danger)]/40 bg-[var(--status-danger)]/10 text-[var(--status-danger)]'
+            }`}
+          >
+            {feedback.text}
+          </div>
+        )}
+
+        <div className={`mt-5 grid grid-cols-1 gap-6 ${showGuide ? 'lg:grid-cols-12' : ''}`}>
+          {/* Left: Connection Form */}
+          <form onSubmit={handleSave} className={`space-y-4 ${showGuide ? 'lg:col-span-7' : ''}`}>
+            <div>
+              <label className="mb-1 flex items-center justify-between text-xs font-semibold text-[var(--text-primary)]">
+                <span>
+                  {isBn ? 'MongoDB Connection URI (Atlas SRV) *' : 'MongoDB Connection URI *'}
+                </span>
+                <span className="inline-flex items-center gap-1 text-[11px] font-normal text-[var(--status-success)]">
+                  <ShieldCheck className="h-3.5 w-3.5" />
+                  AES-256 Encrypted at Rest
+                </span>
+              </label>
+              <div className="relative">
+                <input
+                  type={showUri ? 'text' : 'password'}
+                  required={!statusData?.configured}
+                  value={uri}
+                  onChange={(e) => setUri(e.target.value)}
+                  placeholder={
+                    statusData?.configured
+                      ? isBn
+                        ? 'আগের সেভ করা URI রাখতে খালি রাখুন, অথবা নতুন URI পেস্ট করুন'
+                        : 'Leave blank to keep saved URI, or paste new mongodb+srv://...'
+                      : 'mongodb+srv://username:password@cluster0.xxxxx.mongodb.net/?retryWrites=true&w=majority'
+                  }
+                  className="min-h-[44px] w-full rounded-lg border border-[var(--border-hairline)] pl-3 pr-10 font-mono-tabular text-xs"
+                />
+                <button
+                  type="button"
+                  onClick={() => setShowUri((v) => !v)}
+                  className="absolute right-2 top-1/2 -translate-y-1/2 p-1.5 text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+                  aria-label="Toggle URI visibility"
+                >
+                  {showUri ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
+                </button>
+              </div>
+              <p className="mt-1 text-[11px] text-[var(--text-muted)]">
+                {isBn
+                  ? 'লক্ষ্য রাখুন: পাসওয়ার্ডে @, # বা $ থাকলে তা URL-encode করে (%40, %23, %24) দিন।'
+                  : 'Tip: If your database password contains special characters (@, #, $), URL-encode them first.'}
+              </p>
+            </div>
+
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+              <div>
+                <label className="mb-1 block text-xs font-semibold text-[var(--text-muted)]">
+                  {isBn ? 'Database Name *' : 'Database Name *'}
+                </label>
+                <input
+                  type="text"
+                  required
+                  value={databaseName}
+                  onChange={(e) => setDatabaseName(e.target.value)}
+                  placeholder="banglabank_recruitment"
+                  className="min-h-[42px] w-full rounded-lg border border-[var(--border-hairline)] px-3 font-mono-tabular text-xs"
+                />
+              </div>
+              <div>
+                <label className="mb-1 block text-xs font-semibold text-[var(--text-muted)]">
+                  {isBn ? 'Collection Prefix (ঐচ্ছিক)' : 'Collection Prefix (Optional)'}
+                </label>
+                <input
+                  type="text"
+                  value={collectionPrefix}
+                  onChange={(e) => setCollectionPrefix(e.target.value)}
+                  placeholder={scope === 'platform' ? 'e.g. prod_' : `e.g. org_${tenantId || 1}_`}
+                  className="min-h-[42px] w-full rounded-lg border border-[var(--border-hairline)] px-3 font-mono-tabular text-xs"
+                />
+              </div>
+            </div>
+
+            <div className="space-y-2 rounded-xl border border-[var(--border-hairline)] p-3.5 text-xs">
+              <label className="flex cursor-pointer items-center gap-2.5 font-medium">
+                <input
+                  type="checkbox"
+                  checked={autoSync}
+                  onChange={(e) => setAutoSync(e.target.checked)}
+                  className="h-4 w-4 accent-[#00684A]"
+                />
+                <span>
+                  {isBn
+                    ? 'Auto-Sync: নতুন আবেদন জমা বা অ্যাডমিন ভেরিফাই হলে স্বয়ংক্রিয়ভাবে MongoDB-তে পাঠান'
+                    : 'Auto-Sync: Automatically mirror new submissions & status updates to MongoDB'}
+                </span>
+              </label>
+              <label className="flex cursor-pointer items-center gap-2.5 font-medium">
+                <input
+                  type="checkbox"
+                  checked={syncOnSave}
+                  onChange={(e) => setSyncOnSave(e.target.checked)}
+                  className="h-4 w-4 accent-[#00684A]"
+                />
+                <span>
+                  {isBn
+                    ? 'Save করার সাথে সাথে সব পুরোনো ডাটা একবারে MongoDB-তে সিঙ্ক করুন'
+                    : 'Run initial full data sync immediately when saving'}
+                </span>
+              </label>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2.5 pt-1">
+              <button
+                type="button"
+                disabled={busyAction !== null}
+                onClick={handleTest}
+                className="inline-flex min-h-[42px] items-center gap-2 rounded-[10px] border border-[var(--border-hairline)] px-4 text-xs font-semibold text-[var(--text-primary)] hover:bg-[var(--surface-subtle)] disabled:opacity-50"
+              >
+                {busyAction === 'test' && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
+                <span>{isBn ? '১. কানেকশন টেস্ট করুন' : '1. Test Connection'}</span>
+              </button>
+
+              <button
+                type="submit"
+                disabled={busyAction !== null}
+                className="inline-flex min-h-[42px] items-center gap-2 rounded-[10px] bg-[#00684A] px-5 text-xs font-bold text-white hover:opacity-95 disabled:opacity-50"
+              >
+                {busyAction === 'save' && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
+                <span>{isBn ? '২. সেভ ও কানেক্ট করুন' : '2. Save & Connect'}</span>
+              </button>
+            </div>
+          </form>
+
+          {/* Right: Built-in Step-by-Step Guide */}
+          {showGuide && (
+            <div className="space-y-3 rounded-xl border border-[var(--border-hairline)] bg-[var(--surface-subtle)] p-4 text-xs lg:col-span-5">
+              <h3 className="font-bold text-[var(--text-primary)]">
+                {isBn
+                  ? 'ধাপে ধাপে MongoDB Atlas সেটআপ গাইড'
+                  : 'Step-by-Step MongoDB Atlas Setup'}
+              </h3>
+
+              <ol className="space-y-3 text-[var(--text-secondary)]">
+                <li className="rounded-lg bg-[var(--surface-card)] p-3 border border-[var(--border-hairline)]">
+                  <p className="font-bold text-[var(--text-primary)]">
+                    {isBn ? 'ধাপ ১: ফ্রি ক্লাস্টার তৈরি করুন' : 'Step 1: Create Free Cluster'}
+                  </p>
+                  <p className="mt-1 leading-relaxed">
+                    {isBn
+                      ? 'cloud.mongodb.com-এ লগইন করে "Create" → "M0 (Free)" প্ল্যান সিলেক্ট করে একটি ক্লাস্টার তৈরি করুন।'
+                      : 'Sign in to cloud.mongodb.com, click "Create", choose the M0 Free tier, and deploy a cluster.'}
+                  </p>
+                </li>
+
+                <li className="rounded-lg bg-[var(--surface-card)] p-3 border border-[var(--border-hairline)]">
+                  <p className="font-bold text-[var(--text-primary)]">
+                    {isBn ? 'ধাপ ২: ডাটাবেস ইউজার তৈরি' : 'Step 2: Create Database User'}
+                  </p>
+                  <p className="mt-1 leading-relaxed">
+                    {isBn
+                      ? 'বাম মেনুর "Database Access" থেকে নতুন Username ও Password তৈরি করুন এবং "Read and write to any database" রোল দিন।'
+                      : 'Go to Database Access → Add New Database User, set username/password, and grant Read & Write permissions.'}
+                  </p>
+                </li>
+
+                <li className="rounded-lg bg-[var(--surface-card)] p-3 border border-[var(--border-hairline)]">
+                  <p className="font-bold text-[var(--text-primary)]">
+                    {isBn ? 'ধাপ ৩: নেটওয়ার্ক অ্যাক্সেস (0.0.0.0/0)' : 'Step 3: Allow Network Access'}
+                  </p>
+                  <p className="mt-1 leading-relaxed">
+                    {isBn
+                      ? '"Network Access" → "Add IP Address" → "Allow Access from Anywhere (0.0.0.0/0)" সিলেক্ট করে Confirm করুন।'
+                      : 'Open Network Access → Add IP Address → Allow Access From Anywhere (0.0.0.0/0) so the app server can connect.'}
+                  </p>
+                </li>
+
+                <li className="rounded-lg bg-[var(--surface-card)] p-3 border border-[var(--border-hairline)]">
+                  <p className="font-bold text-[var(--text-primary)]">
+                    {isBn ? 'ধাপ ৪: URI কপি করে কানেক্ট করুন' : 'Step 4: Copy Driver URI & Connect'}
+                  </p>
+                  <p className="mt-1 leading-relaxed">
+                    {isBn
+                      ? 'Cluster-এর "Connect" → "Drivers (Node.js)" থেকে mongodb+srv:// লিংকটি কপি করে <password> এর জায়গায় আপনার পাসওয়ার্ড বসিয়ে বামের বক্সে দিন।'
+                      : 'Click Connect → Drivers (Node.js), copy the mongodb+srv:// string, replace <password>, paste on the left, then click Test & Save.'}
+                  </p>
+                </li>
+              </ol>
+            </div>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+};
