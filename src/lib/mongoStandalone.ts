@@ -1,0 +1,2282 @@
+import crypto from 'node:crypto';
+import type { Express, Request } from 'express';
+import { type Db, MongoClient } from 'mongodb';
+import {
+  checkRateLimit,
+  createCaptchaChallenge,
+  createSessionToken,
+  decryptDocumentPayload,
+  encryptDocumentPayload,
+  hashOtp,
+  hashPassword,
+  isSafeAssetOrHttpUrl,
+  sanitizeCsvCell,
+  verifyCaptchaChallenge,
+  verifyPassword,
+} from './crypto.ts';
+import {
+  formatMongoError,
+  maskMongoUri,
+  testMongoConnection,
+  validateMongoUri,
+} from './mongoConnector.ts';
+import {
+  type AuthRequest,
+  requireAdmin,
+  requireAuth,
+  requireSuperAdmin,
+} from '../middleware/auth.ts';
+import type { PaymentChannel } from '../shared/types.ts';
+import {
+  bulkApplicationUpdateSchema,
+  jobPostSchema,
+  jobPostUpdateSchema,
+  mongoConfigSchema,
+  paymentSchema,
+  step1Schema,
+  step2Schema,
+  step3Schema,
+  submitSchema,
+  superAdminSubscriptionSchema,
+  superAdminTenantSchema,
+  tenantSettingsSchema,
+} from '../shared/validation.ts';
+
+const IDLE_TIMEOUT_MS = 30 * 60 * 1000;
+
+declare global {
+  var _standaloneMongoClient: MongoClient | undefined;
+  var _standaloneMongoUri: string | undefined;
+  var _ephemeralStore:
+    | {
+        tenants: any[];
+        jobPosts: any[];
+        applications: any[];
+        documents: any[];
+        otps: any[];
+        mongoIntegrations: any[];
+        superPasswordHash: string;
+        seeded: boolean;
+      }
+    | undefined;
+}
+
+export function getEnvMongoUri(): string {
+  const candidates = [
+    process.env.MONGODB_URI,
+    process.env.MONGO_URI,
+    process.env.MONGODB_CONNECTION_STRING,
+    process.env.NETLIFY_DATABASE_URL?.startsWith('mongodb') ? process.env.NETLIFY_DATABASE_URL : '',
+    process.env.DATABASE_URL?.startsWith('mongodb') ? process.env.DATABASE_URL : '',
+  ];
+  return (candidates.find((v) => typeof v === 'string' && v.trim().length > 0) || '').trim();
+}
+
+function getMongoDbName(): string {
+  return (process.env.MONGODB_DB_NAME || 'banglabank_recruitment').trim();
+}
+
+async function getMongoDb(): Promise<Db | null> {
+  const uri = getEnvMongoUri();
+  if (!uri) return null;
+  if (global._standaloneMongoClient && global._standaloneMongoUri === uri) {
+    return global._standaloneMongoClient.db(getMongoDbName());
+  }
+  const client = new MongoClient(uri, {
+    serverSelectionTimeoutMS: 6000,
+    connectTimeoutMS: 6000,
+  });
+  await client.connect();
+  global._standaloneMongoClient = client;
+  global._standaloneMongoUri = uri;
+  return client.db(getMongoDbName());
+}
+
+function buildInitialSeedData() {
+  const future21 = new Date(Date.now() + 21 * 86400000).toISOString().slice(0, 10);
+  const future30 = new Date(Date.now() + 30 * 86400000).toISOString().slice(0, 10);
+  const superPassword = process.env.SUPER_ADMIN_PASSWORD || 'super123';
+
+  const tenants = [
+    {
+      id: 1,
+      slug: 'bengal-janata',
+      subdomain: 'jobs.bengaljanatabank.com.bd',
+      nameBn: 'বেঙ্গল জনতা ব্যাংক পিএলসি',
+      nameEn: 'Bengal Janata Bank PLC',
+      taglineBn: 'আধুনিক ব্যাংকিং ও আর্থিক সেবায় দক্ষ জনবল নিয়োগ পোর্টাল',
+      taglineEn: 'Official Talent Acquisition & Online Recruitment Portal',
+      logoUrl: '/src/assets/images/bank_logo_bengal_1796766578804.jpg',
+      coverImageUrl: '/src/assets/images/hero_bank_headquarters_1796766580363.jpg',
+      faviconUrl: '/src/assets/images/bank_logo_bengal_1796766578804.jpg',
+      primaryColor: '#0E9F8E',
+      navyColor: '#0B1F3A',
+      helplinePhone: '+880 9612-004500',
+      helplineEmail: 'careers@bengaljanatabank.com.bd',
+      address: 'Head Office, 45 Motijheel C/A, Dhaka-1000',
+      idPrefix: 'BJ',
+      feeAmount: 500,
+      deadlineDays: 21,
+      contactWindowBn: 'আবেদন শেষের ১৫ কার্যদিবসের মধ্যে SMS ও ইমেইলে লিখিত পরীক্ষার প্রবেশপত্র জানানো হবে',
+      contactWindowEn: 'Written exam admit card updates will be sent via SMS & email within 15 working days after deadline',
+      retentionNoticeBn: 'আপনার NID, পাসপোর্ট ছবি, স্বাক্ষর ও সনদপত্রসমূহ AES-256 এনক্রিপ্টেড ভল্টে সংরক্ষিত থাকে।',
+      retentionNoticeEn: 'Your NID, portrait photo, signature, and certificates are stored in AES-256 encrypted storage.',
+      appSequence: 422,
+      isActivePublic: true,
+      subscriptionStatus: 'Active',
+      subscriptionExpiry: '2027-12-31',
+      adminUsername: 'admin',
+      adminPasswordHash: hashPassword('admin123'),
+      paymentConfigJson: JSON.stringify([
+        {
+          id: 'gw-bkash',
+          method: 'bKash',
+          accountNumber: '01711-004500',
+          accountType: 'Merchant (Payment)',
+          badgeColor: '#E2136E',
+          isActive: true,
+          instructionsBn: 'বিকাশ অ্যাপের Payment অপশন থেকে ০১৭১১-০০৪৫০০ নম্বরে ফি পাঠান।',
+          instructionsEn: 'Send fee via bKash Payment to 01711-004500 using your mobile number as reference.',
+        },
+        {
+          id: 'gw-nagad',
+          method: 'Nagad',
+          accountNumber: '01811-004500',
+          accountType: 'Merchant (Payment)',
+          badgeColor: '#F26522',
+          isActive: true,
+          instructionsBn: 'নগদ অ্যাপের Merchant Pay অপশন থেকে ফি পরিশোধ করে TrxID সংরক্ষণ করুন।',
+          instructionsEn: 'Pay via Nagad Merchant Pay to 01811-004500 and save the TrxID.',
+        },
+      ]),
+      customFieldsJson: JSON.stringify({
+        requireFatherName: true,
+        requireMotherName: true,
+        requireAddress: true,
+        showExpectedSalary: false,
+        requireExperience: false,
+      }),
+      createdAt: new Date().toISOString(),
+    },
+    {
+      id: 2,
+      slug: 'padma-mercantile',
+      subdomain: 'careers.padmamercantile.com.bd',
+      nameBn: 'পদ্মা মার্কেন্টাইল ব্যাংক পিএলসি',
+      nameEn: 'Padma Mercantile Bank PLC',
+      taglineBn: 'রিটেইল, ডিজিটাল ব্যাংকিং ও কর্পোরেট শাখায় ক্যারিয়ার গড়ুন',
+      taglineEn: 'Corporate, SME & Digital Banking Talent Hub',
+      logoUrl: '/src/assets/images/bank_logo_padma_1796766579317.jpg',
+      coverImageUrl: '/src/assets/images/hero_bank_headquarters_1796766580363.jpg',
+      faviconUrl: '/src/assets/images/bank_logo_padma_1796766579317.jpg',
+      primaryColor: '#1D4ED8',
+      navyColor: '#0B1F3A',
+      helplinePhone: '+880 9617-016205',
+      helplineEmail: 'hr@padmamercantile.com.bd',
+      address: 'Karwan Bazar C/A, Dhaka-1215',
+      idPrefix: 'PM',
+      feeAmount: 600,
+      deadlineDays: 30,
+      contactWindowBn: 'আবেদন যাচাই শেষে ২০ কার্যদিবসের মধ্যে যোগাযোগ করা হবে',
+      contactWindowEn: 'Shortlisted candidates will be contacted within 20 working days',
+      retentionNoticeBn: 'আবেদনকারীর সকল ব্যক্তিগত নথি এনক্রিপ্টেড সার্ভার স্টোরেজে সুরক্ষিত থাকে।',
+      retentionNoticeEn: 'All applicant identity documents remain encrypted at rest.',
+      appSequence: 118,
+      isActivePublic: false,
+      subscriptionStatus: 'Active',
+      subscriptionExpiry: '2027-08-31',
+      adminUsername: 'padma',
+      adminPasswordHash: hashPassword('bank123'),
+      paymentConfigJson: JSON.stringify([
+        {
+          id: 'gw-bkash',
+          method: 'bKash',
+          accountNumber: '01911-228800',
+          accountType: 'Merchant (Payment)',
+          badgeColor: '#E2136E',
+          isActive: true,
+          instructionsBn: 'বিকাশ পেমেন্টের মাধ্যমে ফি পরিশোধ করে TrxID লিখুন।',
+          instructionsEn: 'Complete payment via bKash Merchant and provide your TrxID.',
+        },
+      ]),
+      customFieldsJson: JSON.stringify({
+        requireFatherName: true,
+        requireMotherName: true,
+        requireAddress: true,
+        showExpectedSalary: true,
+        requireExperience: true,
+      }),
+      createdAt: new Date().toISOString(),
+    },
+  ];
+
+  const jobPosts = [
+    {
+      id: 1,
+      tenantId: 1,
+      code: 'BJ-2026-01',
+      titleBn: 'প্রবেশনারি অফিসার (PO)',
+      titleEn: 'Probationary Officer (PO)',
+      departmentBn: 'কর্পোরেট ও রিটেইল ব্যাংকিং',
+      departmentEn: 'Corporate & Retail Banking',
+      circularSummaryBn: 'দেশব্যাপী শাখা ও প্রধান কার্যালয়ে নেতৃত্বদানে সক্ষম স্নাতকোত্তর প্রার্থীদের জন্য নিয়োগ বিজ্ঞপ্তি।',
+      circularSummaryEn: 'Fast-track management cadre recruitment for branch operations and corporate banking.',
+      educationReqBn: 'যেকোনো স্বীকৃত বিশ্ববিদ্যালয় থেকে স্নাতকোত্তর (সিজিপিএ কমপক্ষে ৩.০০)',
+      educationReqEn: 'Masters degree from any recognized university (Minimum CGPA 3.00)',
+      experienceReqBn: 'অভিজ্ঞতা বাধ্যতামূলক নয় (ফ্রেশাররাও আবেদন করতে পারবেন)',
+      experienceReqEn: 'No prior experience mandatory; fresh graduates encouraged',
+      ageLimitBn: 'সর্বোচ্চ ৩০ বছর',
+      ageLimitEn: 'Maximum 30 years',
+      salaryRangeBn: 'মাসিক ৫৫,০০০ – ৬৮,০০০ টাকা',
+      salaryRangeEn: 'BDT 55,000 – 68,000 / month',
+      vacancies: 45,
+      deadlineDate: future21,
+      isActive: true,
+    },
+    {
+      id: 2,
+      tenantId: 1,
+      code: 'BJ-2026-02',
+      titleBn: 'ট্রেইনি অ্যাসিস্ট্যান্ট অফিসার (TAO)',
+      titleEn: 'Trainee Assistant Officer (General)',
+      departmentBn: 'জেনারেল ব্যাংকিং ও কাস্টমার সার্ভিস',
+      departmentEn: 'General Banking & Customer Service',
+      circularSummaryBn: 'গ্রাহক সেবা, ক্যাশ ম্যানেজমেন্ট ও ডিজিটাল ব্যাংকিং ডেস্কে দক্ষ অফিসার নিয়োগ।',
+      circularSummaryEn: 'Frontline general banking, teller operations, and digital desk specialists.',
+      educationReqBn: '৪ বছর মেয়াদী স্নাতক / স্নাতকোত্তর ডিগ্রি',
+      educationReqEn: '4-year Bachelors or Masters degree in any discipline',
+      experienceReqBn: 'ফ্রেশাররাও আবেদন করতে পারবেন',
+      experienceReqEn: 'Fresh graduates welcome',
+      ageLimitBn: 'সর্বোচ্চ ৩০ বছর',
+      ageLimitEn: 'Maximum 30 years',
+      salaryRangeBn: 'মাসিক ৩৮,০০০ – ৪৫,০০০ টাকা',
+      salaryRangeEn: 'BDT 38,000 – 45,000 / month',
+      vacancies: 80,
+      deadlineDate: future21,
+      isActive: true,
+    },
+    {
+      id: 3,
+      tenantId: 2,
+      code: 'PM-2026-01',
+      titleBn: 'সিনিয়র অফিসার (IT ও সাইবার সিকিউরিটি)',
+      titleEn: 'Senior Officer (IT & Cyber Security)',
+      departmentBn: 'ডিজিটাল ব্যাংকিং ও ইনফ্রাস্ট্রাকচার',
+      departmentEn: 'Digital Banking & Infrastructure',
+      circularSummaryBn: 'কোর ব্যাংকিং সিস্টেম ও সিকিউরিটি অপারেশনের জন্য অভিজ্ঞ প্রকৌশলী নিয়োগ।',
+      circularSummaryEn: 'Experienced engineers for core banking infrastructure and security operations.',
+      educationReqBn: 'সিএসই / আইটি বিষয়ে বিএসসি ইঞ্জিনিয়ারিং',
+      educationReqEn: 'B.Sc in CSE / Software Engineering / IT',
+      experienceReqBn: 'সংশ্লিষ্ট ক্ষেত্রে কমপক্ষে ২ বছরের অভিজ্ঞতা',
+      experienceReqEn: 'Minimum 2 years relevant experience',
+      ageLimitBn: 'সর্বোচ্চ ৩৪ বছর',
+      ageLimitEn: 'Maximum 34 years',
+      salaryRangeBn: 'মাসিক ৬৫,০০০ – ৮৫,০০০ টাকা',
+      salaryRangeEn: 'BDT 65,000 – 85,000 / month',
+      vacancies: 12,
+      deadlineDate: future30,
+      isActive: true,
+    },
+  ];
+
+  const applications = [
+    {
+      id: 1,
+      tenantId: 1,
+      jobPostId: 1,
+      draftToken: 'seed-draft-bj-417',
+      successToken: null,
+      successViewedAt: null,
+      applicationCode: 'BJ-2026-000417',
+      currentStep: 6,
+      maxStepReached: 6,
+      status: 'verified',
+      fullName: 'Tanvir Ahmed Chowdhury',
+      fatherName: 'Rafiqul Islam Chowdhury',
+      motherName: 'Nasrin Akter',
+      dob: '1998-06-14',
+      nid: '1998269123456',
+      mobile: '01711223344',
+      email: 'tanvir.chowdhury@example.com',
+      district: 'Dhaka',
+      presentAddress: 'Dhanmondi 27, Dhaka-1209',
+      expectedSalary: '60000',
+      educationJson: JSON.stringify([
+        {
+          id: 'ed-1',
+          degree: 'MBA (Finance)',
+          institution: 'University of Dhaka',
+          subject: 'Finance & Banking',
+          passingYear: '2023',
+          result: 'CGPA 3.78',
+        },
+      ]),
+      experienceJson: JSON.stringify([]),
+      documentsJson: null,
+      paymentMethod: 'bKash',
+      senderNumber: '01711223344',
+      trxId: 'BKS982341A',
+      paymentStatus: 'approved',
+      paymentVerifiedAt: new Date(Date.now() - 86400000).toISOString(),
+      declarationAccepted: true,
+      adminNotes: 'Payment verified and shortlist approved.',
+      examSeatPlan: 'Room 402, BIAM Foundation, New Eskaton, Dhaka · 24 May 2026, 10:00 AM',
+      lastActivityAt: new Date().toISOString(),
+      submittedAt: new Date(Date.now() - 86400000).toISOString(),
+      createdAt: new Date(Date.now() - 2 * 86400000).toISOString(),
+      updatedAt: new Date(Date.now() - 86400000).toISOString(),
+    },
+  ];
+
+  return {
+    tenants,
+    jobPosts,
+    applications,
+    documents: [] as any[],
+    otps: [] as any[],
+    mongoIntegrations: [] as any[],
+    superPasswordHash: hashPassword(superPassword),
+    seeded: true,
+  };
+}
+
+function getEphemeralStore() {
+  if (!global._ephemeralStore || !global._ephemeralStore.seeded) {
+    global._ephemeralStore = buildInitialSeedData();
+  }
+  return global._ephemeralStore;
+}
+
+async function ensureMongoSeeded(mongoDb: Db): Promise<void> {
+  const tenantsCol = mongoDb.collection('tenants');
+  const existingCount = await tenantsCol.countDocuments();
+  if (existingCount > 0) return;
+
+  const seed = buildInitialSeedData();
+  await tenantsCol.insertMany(seed.tenants);
+  await mongoDb.collection('job_posts').insertMany(seed.jobPosts);
+  await mongoDb.collection('applications').insertMany(seed.applications);
+  await mongoDb.collection('users').updateOne(
+    { uid: 'local-superadmin' },
+    {
+      $setOnInsert: {
+        uid: 'local-superadmin',
+        email: 'superadmin@banglabank.saas',
+        displayName: 'Platform Super Admin',
+        role: 'super_admin',
+        tenantId: null,
+        passwordHash: seed.superPasswordHash,
+        createdAt: new Date().toISOString(),
+      },
+    },
+    { upsert: true }
+  );
+}
+
+async function nextSequence(mongoDb: Db | null, collection: 'tenants' | 'job_posts' | 'applications'): Promise<number> {
+  if (!mongoDb) {
+    const store = getEphemeralStore();
+    const list =
+      collection === 'tenants'
+        ? store.tenants
+        : collection === 'job_posts'
+        ? store.jobPosts
+        : store.applications;
+    return list.reduce((max, item) => Math.max(max, Number(item.id || 0)), 0) + 1;
+  }
+  const latest = await mongoDb.collection(collection).find().sort({ id: -1 }).limit(1).toArray();
+  return Number(latest[0]?.id || 0) + 1;
+}
+
+function sanitizeTenant(t: Record<string, any>): Record<string, any> {
+  const { adminPasswordHash: _omit, _id: _mongoId, ...rest } = t;
+  return rest;
+}
+
+function checkTenantClosed(tenant: { subscriptionStatus: string; subscriptionExpiry: string }) {
+  if (tenant.subscriptionStatus !== 'Active') {
+    return { isClosed: true, closedReason: 'suspended' as const };
+  }
+  const today = new Date().toISOString().slice(0, 10);
+  if (tenant.subscriptionExpiry && tenant.subscriptionExpiry < today) {
+    return { isClosed: true, closedReason: 'expired' as const };
+  }
+  return { isClosed: false, closedReason: null };
+}
+
+function getClientIp(req: Request): string {
+  const fwd = req.headers['x-forwarded-for'];
+  if (typeof fwd === 'string' && fwd.length > 0) return fwd.split(',')[0].trim();
+  return req.ip || 'unknown';
+}
+
+function resolveScopedTenantIdForMongo(req: AuthRequest): number | null {
+  const requested = req.query.tenantId
+    ? Number(req.query.tenantId)
+    : req.body?.tenantId
+    ? Number(req.body.tenantId)
+    : null;
+  if (req.adminUser?.tenantId) {
+    if (requested && requested !== req.adminUser.tenantId) return null;
+    return req.adminUser.tenantId;
+  }
+  return requested || null;
+}
+
+function buildStandaloneMongoStatus(
+  row: any | null,
+  scope: 'platform' | 'tenant',
+  tenantId: number | null
+) {
+  const envUri = scope === 'platform' ? getEnvMongoUri() : '';
+  if (!row) {
+    if (envUri) {
+      return {
+        configured: true,
+        source: 'env' as const,
+        scope,
+        tenantId,
+        maskedUri: maskMongoUri(envUri),
+        databaseName: getMongoDbName(),
+        collectionPrefix: '',
+        autoSync: true,
+        status: 'connected' as const,
+        lastError: null,
+        lastTestedAt: null,
+        lastSyncedAt: null,
+        lastSyncSummary: null,
+      };
+    }
+    return {
+      configured: false,
+      source: 'none' as const,
+      scope,
+      tenantId,
+      maskedUri: '',
+      databaseName: scope === 'platform' ? 'banglabank_recruitment' : `org_${tenantId}_recruitment`,
+      collectionPrefix: scope === 'platform' ? '' : `org_${tenantId}_`,
+      autoSync: true,
+      status: 'disconnected' as const,
+      lastError: null,
+      lastTestedAt: null,
+      lastSyncedAt: null,
+      lastSyncSummary: null,
+    };
+  }
+  let summary = null;
+  if (row.lastSyncSummary) {
+    try {
+      summary = typeof row.lastSyncSummary === 'string' ? JSON.parse(row.lastSyncSummary) : row.lastSyncSummary;
+    } catch {
+      summary = null;
+    }
+  }
+  return {
+    configured: true,
+    source: 'database' as const,
+    scope,
+    tenantId,
+    maskedUri: row.maskedUri,
+    databaseName: row.databaseName,
+    collectionPrefix: row.collectionPrefix || '',
+    autoSync: Boolean(row.autoSync),
+    status: row.status || 'connected',
+    lastError: row.lastError || null,
+    lastTestedAt: row.lastTestedAt || null,
+    lastSyncedAt: row.lastSyncedAt || null,
+    lastSyncSummary: summary,
+  };
+}
+
+export function mountStandaloneRouter(app: Express) {
+  async function getCtx() {
+    const mongoDb = await getMongoDb().catch(() => null);
+    if (mongoDb) {
+      await ensureMongoSeeded(mongoDb);
+      return { mongoDb, store: null };
+    }
+    return { mongoDb: null, store: getEphemeralStore() };
+  }
+
+  async function listTenants(mongoDb: Db | null): Promise<any[]> {
+    if (mongoDb) return mongoDb.collection('tenants').find().sort({ id: 1 }).toArray();
+    return [...getEphemeralStore().tenants].sort((a, b) => a.id - b.id);
+  }
+
+  async function listJobs(mongoDb: Db | null, tenantId?: number): Promise<any[]> {
+    if (mongoDb) {
+      const q = tenantId ? { tenantId } : {};
+      return mongoDb.collection('job_posts').find(q).sort({ id: 1 }).toArray();
+    }
+    const all = getEphemeralStore().jobPosts;
+    return (tenantId ? all.filter((j) => j.tenantId === tenantId) : all).sort((a, b) => a.id - b.id);
+  }
+
+  async function listApplications(mongoDb: Db | null, tenantId?: number): Promise<any[]> {
+    if (mongoDb) {
+      const q = tenantId ? { tenantId } : {};
+      return mongoDb.collection('applications').find(q).sort({ id: -1 }).toArray();
+    }
+    const all = getEphemeralStore().applications;
+    return (tenantId ? all.filter((a) => a.tenantId === tenantId) : all).sort((a, b) => b.id - a.id);
+  }
+
+  async function getDocDataUri(
+    mongoDb: Db | null,
+    applicationId: number,
+    docType: 'photo' | 'signature'
+  ): Promise<string | null> {
+    const docs = mongoDb
+      ? await mongoDb.collection('application_documents').find({ applicationId, docType }).toArray()
+      : getEphemeralStore().documents.filter((d) => d.applicationId === applicationId && d.docType === docType);
+    if (!docs[0]) return null;
+    try {
+      return `data:${docs[0].mimeType};base64,${decryptDocumentPayload(docs[0].encryptedData)}`;
+    } catch {
+      return null;
+    }
+  }
+
+  async function getStandaloneIntegrationRow(mongoDb: Db | null, scope: 'platform' | 'tenant', tenantId: number | null) {
+    if (mongoDb) {
+      return mongoDb.collection('mongo_integrations').findOne({ scope, tenantId });
+    }
+    return (
+      getEphemeralStore().mongoIntegrations.find((r) => r.scope === scope && r.tenantId === tenantId) ||
+      null
+    );
+  }
+
+  async function runStandaloneSyncToMongo(params: {
+    sourceMongoDb: Db | null;
+    uri: string;
+    databaseName: string;
+    collectionPrefix?: string;
+    tenantId?: number | null;
+  }): Promise<{ tenantsSynced: number; jobsSynced: number; applicationsSynced: number }> {
+    const check = validateMongoUri(params.uri);
+    if (!check.ok) throw new Error(check.error);
+
+    const [tenantRows, jobRows, appRows] = await Promise.all([
+      listTenants(params.sourceMongoDb).then((rows) =>
+        params.tenantId ? rows.filter((t) => t.id === params.tenantId) : rows
+      ),
+      listJobs(params.sourceMongoDb, params.tenantId || undefined),
+      listApplications(params.sourceMongoDb, params.tenantId || undefined),
+    ]);
+
+    const prefix = (params.collectionPrefix || '').trim();
+    const client = new MongoClient(check.uri, {
+      serverSelectionTimeoutMS: 8000,
+      connectTimeoutMS: 8000,
+    });
+    try {
+      await client.connect();
+      const targetDb = client.db(params.databaseName);
+      if (tenantRows.length > 0) {
+        await targetDb.collection(`${prefix}tenants`).bulkWrite(
+          tenantRows.map((t) => ({
+            updateOne: {
+              filter: { id: t.id },
+              update: { $set: { ...sanitizeTenant(t), syncedAt: new Date() } },
+              upsert: true,
+            },
+          }))
+        );
+      }
+      if (jobRows.length > 0) {
+        await targetDb.collection(`${prefix}job_posts`).bulkWrite(
+          jobRows.map(({ _id: _, ...j }) => ({
+            updateOne: {
+              filter: { id: j.id },
+              update: { $set: { ...j, syncedAt: new Date() } },
+              upsert: true,
+            },
+          }))
+        );
+      }
+      if (appRows.length > 0) {
+        await targetDb.collection(`${prefix}applications`).bulkWrite(
+          appRows.map(({ _id: _, ...a }) => ({
+            updateOne: {
+              filter: { id: a.id },
+              update: { $set: { ...a, syncedAt: new Date() } },
+              upsert: true,
+            },
+          }))
+        );
+      }
+      return {
+        tenantsSynced: tenantRows.length,
+        jobsSynced: jobRows.length,
+        applicationsSynced: appRows.length,
+      };
+    } finally {
+      await client.close().catch(() => {});
+    }
+  }
+
+  // Public Portal
+  app.get('/api/public/portal', async (_req, res) => {
+    try {
+      const { mongoDb } = await getCtx();
+      const allTenants = await listTenants(mongoDb);
+      const tenant = allTenants.find((t) => t.isActivePublic) || allTenants[0];
+      if (!tenant) return res.status(404).json({ error: 'No public recruitment portal configured.' });
+
+      const closure = checkTenantClosed(tenant);
+      const jobs = closure.isClosed
+        ? []
+        : (await listJobs(mongoDb, tenant.id)).filter((j) => j.isActive);
+
+      res.json({
+        tenant: sanitizeTenant(tenant),
+        jobs: jobs.map(({ _id: _, ...rest }) => rest),
+        isClosed: closure.isClosed,
+        closedReason: closure.closedReason,
+      });
+    } catch (error) {
+      console.error('Standalone public portal error:', error);
+      res.status(500).json({ error: 'Failed to load public portal.' });
+    }
+  });
+
+  app.get('/api/tenants/:slug', async (req, res) => {
+    try {
+      const { mongoDb } = await getCtx();
+      const slug = String(req.params.slug || '').trim();
+      const allTenants = await listTenants(mongoDb);
+      const tenant = allTenants.find((t) => t.slug === slug);
+      if (!tenant) return res.status(404).json({ error: 'Recruitment portal not found.' });
+
+      const closure = checkTenantClosed(tenant);
+      const jobs = closure.isClosed
+        ? []
+        : (await listJobs(mongoDb, tenant.id)).filter((j) => j.isActive);
+
+      res.json({
+        tenant: sanitizeTenant(tenant),
+        jobs: jobs.map(({ _id: _, ...rest }) => rest),
+        isClosed: closure.isClosed,
+        closedReason: closure.closedReason,
+      });
+    } catch {
+      res.status(500).json({ error: 'Failed to load job portal.' });
+    }
+  });
+
+  // Auth Login
+  app.post('/api/auth/login', async (req, res) => {
+    try {
+      const ip = getClientIp(req);
+      if (!checkRateLimit(`login:${ip}`, 20, 60_000)) {
+        return res.status(429).json({ error: 'Too many login attempts. Please wait a minute.' });
+      }
+      const { mongoDb } = await getCtx();
+      const { mode, username, password } = req.body || {};
+      const cleanUser = String(username || '').trim();
+      const cleanPass = String(password || '');
+      if (!cleanUser || !cleanPass) {
+        return res.status(400).json({ error: 'Username and password are required.' });
+      }
+
+      if (mode === 'super_admin') {
+        if (cleanUser !== 'superadmin') {
+          return res.status(401).json({ error: 'Invalid Super Admin credentials.' });
+        }
+        const envOverride = process.env.SUPER_ADMIN_PASSWORD;
+        let storedHash: string | undefined;
+        if (mongoDb) {
+          const u = await mongoDb.collection('users').findOne({ uid: 'local-superadmin' });
+          storedHash = u?.passwordHash;
+        } else {
+          storedHash = getEphemeralStore().superPasswordHash;
+        }
+        const valid = envOverride
+          ? cleanPass === envOverride
+          : verifyPassword(cleanPass, storedHash);
+        if (!valid) {
+          return res.status(401).json({ error: 'Invalid Super Admin credentials.' });
+        }
+        const token = createSessionToken({
+          role: 'super_admin',
+          username: 'superadmin',
+          tenantId: null,
+          email: 'superadmin@banglabank.saas',
+        });
+        return res.json({
+          token,
+          user: {
+            role: 'super_admin',
+            username: 'superadmin',
+            tenantId: null,
+            email: 'superadmin@banglabank.saas',
+          },
+        });
+      }
+
+      const allTenants = (await listTenants(mongoDb)).sort(
+        (a, b) => Number(Boolean(b.isActivePublic)) - Number(Boolean(a.isActivePublic)) || a.id - b.id
+      );
+      const matched = allTenants.find(
+        (t) => t.adminUsername === cleanUser && verifyPassword(cleanPass, t.adminPasswordHash)
+      );
+      if (!matched) {
+        return res.status(401).json({ error: 'Invalid Organization Admin username or password.' });
+      }
+      const token = createSessionToken({
+        role: 'tenant_admin',
+        username: matched.adminUsername,
+        tenantId: matched.id,
+        email: matched.helplineEmail,
+      });
+      return res.json({
+        token,
+        user: {
+          role: 'tenant_admin',
+          username: matched.adminUsername,
+          tenantId: matched.id,
+          tenantSlug: matched.slug,
+          email: matched.helplineEmail,
+        },
+        tenant: sanitizeTenant(matched),
+      });
+    } catch {
+      res.status(500).json({ error: 'Authentication service failed.' });
+    }
+  });
+
+  // Captcha
+  app.get('/api/captcha', (req, res) => {
+    const ip = getClientIp(req);
+    if (!checkRateLimit(`captcha:${ip}`, 40, 60_000)) {
+      return res.status(429).json({ error: 'Too many requests. Please wait a moment.' });
+    }
+    res.json(createCaptchaChallenge());
+  });
+
+  // Wizard: Start / Draft / Ping / Step Save (Exact API paths)
+  const startDraftHandler = async (req: Request, res: any) => {
+    try {
+      const ip = getClientIp(req);
+      if (!checkRateLimit(`start:${ip}`, 25, 60_000)) {
+        return res.status(429).json({ error: 'Rate limit exceeded. Please wait.' });
+      }
+      const { mongoDb } = await getCtx();
+      const { tenantSlug, jobPostId } = req.body || {};
+      const allTenants = await listTenants(mongoDb);
+      const tenant = allTenants.find((t) => t.slug === String(tenantSlug || ''));
+      if (!tenant) return res.status(404).json({ error: 'Tenant not found.' });
+      const closure = checkTenantClosed(tenant);
+      if (closure.isClosed) {
+        return res.status(403).json({ error: 'Recruitment portal is currently suspended or expired.' });
+      }
+
+      let validJobId: number | null = null;
+      if (jobPostId) {
+        const parsed = step1Schema.safeParse({ jobPostId: Number(jobPostId) });
+        if (parsed.success) {
+          const jobs = await listJobs(mongoDb, tenant.id);
+          const found = jobs.find((j) => j.id === parsed.data.jobPostId && j.isActive);
+          if (found) validJobId = found.id;
+        }
+      }
+
+      const draftToken = crypto.randomUUID();
+      const id = await nextSequence(mongoDb, 'applications');
+      const now = new Date().toISOString();
+      const doc = {
+        id,
+        tenantId: tenant.id,
+        jobPostId: validJobId,
+        draftToken,
+        successToken: null,
+        successViewedAt: null,
+        applicationCode: null,
+        currentStep: validJobId ? 2 : 1,
+        maxStepReached: validJobId ? 2 : 1,
+        status: 'draft',
+        fullName: null,
+        fatherName: null,
+        motherName: null,
+        dob: null,
+        nid: null,
+        mobile: null,
+        email: null,
+        district: null,
+        presentAddress: null,
+        expectedSalary: null,
+        educationJson: null,
+        experienceJson: null,
+        documentsJson: null,
+        paymentMethod: null,
+        senderNumber: null,
+        trxId: null,
+        paymentStatus: 'unpaid',
+        paymentVerifiedAt: null,
+        declarationAccepted: false,
+        adminNotes: null,
+        examSeatPlan: null,
+        lastActivityAt: now,
+        submittedAt: null,
+        createdAt: now,
+        updatedAt: now,
+      };
+      if (mongoDb) {
+        await mongoDb.collection('applications').insertOne(doc);
+      } else {
+        getEphemeralStore().applications.push(doc);
+      }
+      res.status(201).json({ draftToken, application: doc });
+    } catch {
+      res.status(500).json({ error: 'Could not initialize application draft.' });
+    }
+  };
+  app.post('/api/applications/start', startDraftHandler);
+  app.post('/api/applications/draft', startDraftHandler);
+
+  app.get('/api/applications/draft/:draftToken', async (req, res) => {
+    try {
+      const { mongoDb } = await getCtx();
+      const token = String(req.params.draftToken || '').trim();
+      const appRow = mongoDb
+        ? await mongoDb.collection('applications').findOne({ draftToken: token })
+        : getEphemeralStore().applications.find((a) => a.draftToken === token);
+      if (!appRow) return res.status(404).json({ error: 'Draft not found.' });
+
+      const lastAct = appRow.lastActivityAt ? new Date(appRow.lastActivityAt).getTime() : Date.now();
+      const idleExpired = appRow.status === 'draft' && Date.now() - lastAct > IDLE_TIMEOUT_MS;
+
+      const docs = mongoDb
+        ? await mongoDb.collection('application_documents').find({ applicationId: appRow.id }).toArray()
+        : getEphemeralStore().documents.filter((d) => d.applicationId === appRow.id);
+
+      const { _id: _, ...cleanApp } = appRow;
+      res.json({
+        application: cleanApp,
+        documents: docs.map((d) => ({
+          id: d.id,
+          docType: d.docType,
+          fileName: d.fileName,
+          mimeType: d.mimeType,
+          fileSize: d.fileSize,
+        })),
+        idleExpired,
+      });
+    } catch {
+      res.status(500).json({ error: 'Failed to load saved application.' });
+    }
+  });
+
+  app.post('/api/applications/:draftToken/ping', async (req, res) => {
+    try {
+      const { mongoDb } = await getCtx();
+      const token = String(req.params.draftToken || '').trim();
+      const now = new Date().toISOString();
+      if (mongoDb) {
+        await mongoDb.collection('applications').updateOne({ draftToken: token }, { $set: { lastActivityAt: now } });
+      } else {
+        const row = getEphemeralStore().applications.find((a) => a.draftToken === token);
+        if (row) row.lastActivityAt = now;
+      }
+      res.json({ ok: true });
+    } catch {
+      res.status(500).json({ error: 'Failed to refresh session.' });
+    }
+  });
+
+  const saveStepHandler = async (req: Request, res: any) => {
+    try {
+      const ip = getClientIp(req);
+      if (!checkRateLimit(`step:${ip}`, 30, 60_000)) {
+        return res.status(429).json({ error: 'Too many save requests. Please slow down.' });
+      }
+      const { mongoDb } = await getCtx();
+      const token = String(req.params.draftToken || '').trim();
+      const stepNum = Number(req.params.stepNum);
+      const existing = mongoDb
+        ? await mongoDb.collection('applications').findOne({ draftToken: token })
+        : getEphemeralStore().applications.find((a) => a.draftToken === token);
+      if (!existing) return res.status(404).json({ error: 'Application draft not found.' });
+      if (existing.status === 'submitted_pending' || existing.status === 'verified') {
+        return res.status(400).json({ error: 'Submitted applications cannot be edited.' });
+      }
+
+      const updateFields: Record<string, any> = {
+        lastActivityAt: new Date().toISOString(),
+        updatedAt: new Date().toISOString(),
+      };
+
+      if (stepNum === 1) {
+        const parsed = step1Schema.safeParse(req.body);
+        if (!parsed.success) return res.status(400).json({ error: parsed.error.issues[0]?.message });
+        updateFields.jobPostId = parsed.data.jobPostId;
+        updateFields.currentStep = 2;
+        updateFields.maxStepReached = Math.max(existing.maxStepReached, 2);
+      } else if (stepNum === 2) {
+        const parsed = step2Schema.safeParse(req.body);
+        if (!parsed.success) return res.status(400).json({ error: parsed.error.issues[0]?.message });
+        if (!verifyCaptchaChallenge(parsed.data.captchaId, parsed.data.captchaAnswer)) {
+          return res.status(400).json({ error: 'Security verification answer is incorrect or expired.' });
+        }
+        Object.assign(updateFields, {
+          fullName: parsed.data.fullName,
+          fatherName: parsed.data.fatherName,
+          motherName: parsed.data.motherName,
+          dob: parsed.data.dob,
+          nid: parsed.data.nid,
+          mobile: parsed.data.mobile,
+          email: parsed.data.email,
+          district: parsed.data.district,
+          presentAddress: parsed.data.presentAddress,
+          expectedSalary: parsed.data.expectedSalary,
+          currentStep: 3,
+          maxStepReached: Math.max(existing.maxStepReached, 3),
+        });
+      } else if (stepNum === 3) {
+        const parsed = step3Schema.safeParse(req.body);
+        if (!parsed.success) return res.status(400).json({ error: parsed.error.issues[0]?.message });
+        updateFields.educationJson = JSON.stringify(parsed.data.education);
+        updateFields.experienceJson = JSON.stringify(parsed.data.experience);
+        updateFields.currentStep = 4;
+        updateFields.maxStepReached = Math.max(existing.maxStepReached, 4);
+      } else if (stepNum === 4) {
+        const docs = mongoDb
+          ? await mongoDb.collection('application_documents').find({ applicationId: existing.id }).toArray()
+          : getEphemeralStore().documents.filter((d) => d.applicationId === existing.id);
+        const uploaded = new Set(docs.map((d) => d.docType));
+        const missing = ['photo', 'signature', 'nid', 'certificate', 'cv'].filter((t) => !uploaded.has(t));
+        if (missing.length > 0) {
+          return res.status(400).json({ error: `Please upload all required documents: ${missing.join(', ')}` });
+        }
+        updateFields.currentStep = 5;
+        updateFields.maxStepReached = Math.max(existing.maxStepReached, 5);
+      } else {
+        return res.status(400).json({ error: 'Unsupported step number.' });
+      }
+
+      if (mongoDb) {
+        await mongoDb.collection('applications').updateOne({ id: existing.id }, { $set: updateFields });
+        const updated = await mongoDb.collection('applications').findOne({ id: existing.id });
+        const { _id: _, ...clean } = updated!;
+        return res.json({ application: clean });
+      }
+      Object.assign(existing, updateFields);
+      res.json({ application: existing });
+    } catch {
+      res.status(500).json({ error: 'Failed to save step.' });
+    }
+  };
+  app.put('/api/applications/:draftToken/step/:stepNum', saveStepHandler);
+  app.patch('/api/applications/:draftToken/step/:stepNum', saveStepHandler);
+
+  app.post('/api/applications/:draftToken/documents', async (req, res) => {
+    try {
+      const { mongoDb } = await getCtx();
+      const token = String(req.params.draftToken || '').trim();
+      const { docType, fileName, mimeType, base64Data } = req.body || {};
+      if (!['photo', 'signature', 'nid', 'certificate', 'cv'].includes(docType)) {
+        return res.status(400).json({ error: 'Invalid document type.' });
+      }
+      const isImg = docType === 'photo' || docType === 'signature';
+      const allowed = isImg
+        ? ['image/jpeg', 'image/png', 'image/webp']
+        : ['image/jpeg', 'image/png', 'image/webp', 'application/pdf'];
+      if (!allowed.includes(mimeType)) {
+        return res.status(400).json({ error: 'Unsupported file format.' });
+      }
+      const appRow = mongoDb
+        ? await mongoDb.collection('applications').findOne({ draftToken: token })
+        : getEphemeralStore().applications.find((a) => a.draftToken === token);
+      if (!appRow) return res.status(404).json({ error: 'Draft not found.' });
+
+      const encrypted = encryptDocumentPayload(String(base64Data));
+      const rawBytes = Math.floor((String(base64Data).length * 3) / 4);
+      const record = {
+        id: Math.floor(Math.random() * 1_000_000_000),
+        applicationId: appRow.id,
+        docType,
+        fileName: String(fileName || docType).slice(0, 120),
+        mimeType,
+        fileSize: rawBytes,
+        encryptedData: encrypted,
+        createdAt: new Date().toISOString(),
+      };
+
+      if (mongoDb) {
+        await mongoDb.collection('application_documents').deleteMany({ applicationId: appRow.id, docType });
+        await mongoDb.collection('application_documents').insertOne(record);
+      } else {
+        const s = getEphemeralStore();
+        s.documents = s.documents.filter((d) => !(d.applicationId === appRow.id && d.docType === docType));
+        s.documents.push(record);
+      }
+
+      res.json({
+        document: {
+          id: record.id,
+          docType: record.docType,
+          fileName: record.fileName,
+          mimeType: record.mimeType,
+          fileSize: record.fileSize,
+        },
+      });
+    } catch {
+      res.status(500).json({ error: 'Failed to encrypt and upload document.' });
+    }
+  });
+
+  app.delete('/api/applications/:draftToken/documents/:docType', async (req, res) => {
+    try {
+      const { mongoDb } = await getCtx();
+      const token = String(req.params.draftToken || '').trim();
+      const docType = String(req.params.docType || '').trim();
+      const appRow = mongoDb
+        ? await mongoDb.collection('applications').findOne({ draftToken: token })
+        : getEphemeralStore().applications.find((a) => a.draftToken === token);
+      if (!appRow) return res.status(404).json({ error: 'Draft not found.' });
+      if (mongoDb) {
+        await mongoDb.collection('application_documents').deleteMany({ applicationId: appRow.id, docType });
+      } else {
+        const s = getEphemeralStore();
+        s.documents = s.documents.filter((d) => !(d.applicationId === appRow.id && d.docType === docType));
+      }
+      res.json({ ok: true });
+    } catch {
+      res.status(500).json({ error: 'Failed to delete document.' });
+    }
+  });
+
+  app.post('/api/applications/:draftToken/payment', async (req, res) => {
+    try {
+      const { mongoDb } = await getCtx();
+      const token = String(req.params.draftToken || '').trim();
+      const parsed = paymentSchema.safeParse(req.body);
+      if (!parsed.success) return res.status(400).json({ error: parsed.error.issues[0]?.message });
+      const existing = mongoDb
+        ? await mongoDb.collection('applications').findOne({ draftToken: token })
+        : getEphemeralStore().applications.find((a) => a.draftToken === token);
+      if (!existing) return res.status(404).json({ error: 'Application draft not found.' });
+
+      const normalizedTrx = parsed.data.trxId.trim().toUpperCase();
+      const allApps = await listApplications(mongoDb);
+      const dup = allApps.some(
+        (a) =>
+          a.id !== existing.id &&
+          a.status !== 'rejected' &&
+          String(a.trxId || '').toUpperCase() === normalizedTrx
+      );
+      if (dup) {
+        return res.status(409).json({
+          error: 'Duplicate Transaction ID detected. This TrxID has already been used.',
+        });
+      }
+
+      const patch = {
+        paymentMethod: parsed.data.paymentMethod.trim(),
+        senderNumber: parsed.data.senderNumber,
+        trxId: normalizedTrx,
+        paymentStatus: 'verifying',
+        status: 'payment_verifying',
+        currentStep: 6,
+        maxStepReached: 6,
+        lastActivityAt: new Date().toISOString(),
+        updatedAt: new Date().toISOString(),
+      };
+      if (mongoDb) {
+        await mongoDb.collection('applications').updateOne({ id: existing.id }, { $set: patch });
+        const updated = await mongoDb.collection('applications').findOne({ id: existing.id });
+        const { _id: _, ...clean } = updated!;
+        return res.json({ application: clean });
+      }
+      Object.assign(existing, patch);
+      res.json({ application: existing });
+    } catch {
+      res.status(500).json({ error: 'Payment verification check failed.' });
+    }
+  });
+
+  app.post('/api/applications/:draftToken/submit', async (req, res) => {
+    try {
+      const { mongoDb } = await getCtx();
+      const token = String(req.params.draftToken || '').trim();
+      const parsed = submitSchema.safeParse(req.body);
+      if (!parsed.success) return res.status(400).json({ error: parsed.error.issues[0]?.message });
+      const existing = mongoDb
+        ? await mongoDb.collection('applications').findOne({ draftToken: token })
+        : getEphemeralStore().applications.find((a) => a.draftToken === token);
+      if (!existing) return res.status(404).json({ error: 'Application not found.' });
+      if (existing.successToken && existing.applicationCode) {
+        return res.json({ successToken: existing.successToken, applicationCode: existing.applicationCode });
+      }
+      if (!existing.trxId) {
+        return res.status(403).json({ error: 'Payment verification is incomplete.' });
+      }
+
+      const allTenants = await listTenants(mongoDb);
+      const tenant = allTenants.find((t) => t.id === existing.tenantId);
+      const nextSeq = Number(tenant?.appSequence || 100) + 1;
+      const year = new Date().getFullYear();
+      const applicationCode = `${tenant?.idPrefix || 'APP'}-${year}-${String(nextSeq).padStart(6, '0')}`;
+      const successToken = crypto.randomBytes(24).toString('hex');
+      const now = new Date().toISOString();
+
+      if (mongoDb) {
+        await mongoDb.collection('tenants').updateOne({ id: tenant!.id }, { $set: { appSequence: nextSeq } });
+        await mongoDb.collection('applications').updateOne(
+          { id: existing.id },
+          {
+            $set: {
+              applicationCode,
+              successToken,
+              declarationAccepted: true,
+              status: existing.paymentStatus === 'approved' ? 'verified' : 'submitted_pending',
+              submittedAt: now,
+              lastActivityAt: now,
+              updatedAt: now,
+            },
+          }
+        );
+      } else {
+        if (tenant) tenant.appSequence = nextSeq;
+        Object.assign(existing, {
+          applicationCode,
+          successToken,
+          declarationAccepted: true,
+          status: existing.paymentStatus === 'approved' ? 'verified' : 'submitted_pending',
+          submittedAt: now,
+          lastActivityAt: now,
+          updatedAt: now,
+        });
+      }
+
+      res.json({ successToken, applicationCode });
+    } catch {
+      res.status(500).json({ error: 'Failed to finalize application.' });
+    }
+  });
+
+  app.get('/api/applications/success/:token', async (req, res) => {
+    try {
+      const { mongoDb } = await getCtx();
+      const token = String(req.params.token || '').trim();
+      const appRow = mongoDb
+        ? await mongoDb.collection('applications').findOne({ successToken: token })
+        : getEphemeralStore().applications.find((a) => a.successToken === token);
+      if (!appRow) return res.status(404).json({ error: 'Confirmation card not found.' });
+
+      const allTenants = await listTenants(mongoDb);
+      const tenant = allTenants.find((t) => t.id === appRow.tenantId);
+      const jobs = await listJobs(mongoDb, appRow.tenantId);
+      const job = jobs.find((j) => j.id === appRow.jobPostId) || null;
+      const [photoDataUri, signatureDataUri] = await Promise.all([
+        getDocDataUri(mongoDb, appRow.id, 'photo'),
+        getDocDataUri(mongoDb, appRow.id, 'signature'),
+      ]);
+
+      const isFirstView = !appRow.successViewedAt;
+      if (isFirstView) {
+        const now = new Date().toISOString();
+        if (mongoDb) {
+          await mongoDb.collection('applications').updateOne({ id: appRow.id }, { $set: { successViewedAt: now } });
+        } else {
+          appRow.successViewedAt = now;
+        }
+      }
+
+      res.json({
+        isFirstView,
+        application: {
+          applicationCode: appRow.applicationCode,
+          fullName: appRow.fullName,
+          fatherName: appRow.fatherName,
+          motherName: appRow.motherName,
+          dob: appRow.dob,
+          nid: appRow.nid,
+          mobile: appRow.mobile,
+          email: appRow.email,
+          district: appRow.district,
+          presentAddress: appRow.presentAddress,
+          education: appRow.educationJson ? JSON.parse(appRow.educationJson) : [],
+          experience: appRow.experienceJson ? JSON.parse(appRow.experienceJson) : [],
+          paymentMethod: appRow.paymentMethod,
+          trxId: appRow.trxId,
+          paymentStatus: appRow.paymentStatus,
+          status: appRow.status,
+          examSeatPlan: appRow.examSeatPlan,
+          submittedAt: appRow.submittedAt,
+          updatedAt: appRow.updatedAt,
+        },
+        tenant: tenant ? sanitizeTenant(tenant) : null,
+        job,
+        photoDataUri,
+        signatureDataUri,
+      });
+    } catch {
+      res.status(500).json({ error: 'Failed to load confirmation card.' });
+    }
+  });
+
+  app.get('/api/status', async (req, res) => {
+    try {
+      const { mongoDb } = await getCtx();
+      const code = String(req.query.id || '').trim().toUpperCase();
+      if (!code) return res.status(400).json({ error: 'Application ID is required.' });
+      const allApps = await listApplications(mongoDb);
+      const match = allApps.find((a) => String(a.applicationCode || '').toUpperCase() === code);
+      if (!match) return res.status(404).json({ error: 'No application found with that ID.' });
+
+      const allTenants = await listTenants(mongoDb);
+      const tenant = allTenants.find((t) => t.id === match.tenantId);
+      const jobs = await listJobs(mongoDb, match.tenantId);
+      const job = jobs.find((j) => j.id === match.jobPostId) || null;
+      const [photoDataUri, signatureDataUri] = await Promise.all([
+        getDocDataUri(mongoDb, match.id, 'photo'),
+        getDocDataUri(mongoDb, match.id, 'signature'),
+      ]);
+
+      const rawNid = String(match.nid || '');
+      const maskedNid =
+        rawNid.length > 4 ? `${'*'.repeat(rawNid.length - 4)}${rawNid.slice(-4)}` : rawNid;
+
+      res.json({
+        applicationCode: match.applicationCode,
+        status: match.status,
+        paymentStatus: match.paymentStatus,
+        submittedAt: match.submittedAt,
+        updatedAt: match.updatedAt,
+        fullName: match.fullName,
+        fatherName: match.fatherName,
+        motherName: match.motherName,
+        dob: match.dob,
+        nid: maskedNid,
+        mobile: match.mobile,
+        email: match.email,
+        district: match.district,
+        presentAddress: match.presentAddress,
+        paymentMethod: match.paymentMethod,
+        trxId: match.trxId,
+        examSeatPlan: match.examSeatPlan,
+        education: match.educationJson ? JSON.parse(match.educationJson) : [],
+        experience: match.experienceJson ? JSON.parse(match.experienceJson) : [],
+        photoDataUri,
+        signatureDataUri,
+        tenant: tenant ? sanitizeTenant(tenant) : null,
+        job: job
+          ? { titleBn: job.titleBn, titleEn: job.titleEn, code: job.code, deadlineDate: job.deadlineDate }
+          : null,
+      });
+    } catch {
+      res.status(500).json({ error: 'Failed to look up application status.' });
+    }
+  });
+
+  // OTP Draft Recovery
+  app.post('/api/otp/request', async (req, res) => {
+    try {
+      const { mongoDb } = await getCtx();
+      const { tenantSlug, mobile } = req.body || {};
+      const cleanMobile = String(mobile || '').trim();
+      if (!/^01[3-9]\d{8}$/.test(cleanMobile)) {
+        return res.status(400).json({ error: 'Enter a valid 11-digit BD mobile number.' });
+      }
+      const allTenants = await listTenants(mongoDb);
+      const tenant = allTenants.find((t) => t.slug === String(tenantSlug || ''));
+      if (!tenant) return res.status(404).json({ error: 'Recruitment portal not found.' });
+
+      const apps = (await listApplications(mongoDb, tenant.id)).filter(
+        (a) => a.mobile === cleanMobile && (a.status === 'draft' || a.status === 'payment_verifying')
+      );
+      if (apps.length === 0) {
+        return res.status(404).json({ error: 'No saved draft found for this mobile number under this portal.' });
+      }
+
+      const otpCode = String(crypto.randomInt(100000, 999999));
+      const otpEntry = {
+        tenantId: tenant.id,
+        mobile: cleanMobile,
+        otpCodeHash: hashOtp(cleanMobile, otpCode),
+        expiresAt: new Date(Date.now() + 10 * 60 * 1000).toISOString(),
+        attempts: 0,
+      };
+      if (mongoDb) {
+        await mongoDb.collection('draft_otps').insertOne(otpEntry);
+      } else {
+        getEphemeralStore().otps.push(otpEntry);
+      }
+      res.json({ sent: true, expiresInMinutes: 10, demoOtpHint: otpCode });
+    } catch {
+      res.status(500).json({ error: 'Failed to generate recovery OTP.' });
+    }
+  });
+
+  app.post('/api/otp/verify', async (req, res) => {
+    try {
+      const { mongoDb } = await getCtx();
+      const { tenantSlug, mobile, otp } = req.body || {};
+      const cleanMobile = String(mobile || '').trim();
+      const cleanOtp = String(otp || '').trim();
+      const allTenants = await listTenants(mongoDb);
+      const tenant = allTenants.find((t) => t.slug === String(tenantSlug || ''));
+      if (!tenant) return res.status(404).json({ error: 'Recruitment portal not found.' });
+
+      const otpRow = mongoDb
+        ? (
+            await mongoDb
+              .collection('draft_otps')
+              .find({ tenantId: tenant.id, mobile: cleanMobile })
+              .sort({ _id: -1 })
+              .limit(1)
+              .toArray()
+          )[0]
+        : [...getEphemeralStore().otps]
+            .reverse()
+            .find((o) => o.tenantId === tenant.id && o.mobile === cleanMobile);
+
+      if (!otpRow || new Date(otpRow.expiresAt).getTime() < Date.now()) {
+        return res.status(400).json({ error: 'OTP expired or not requested.' });
+      }
+      if (hashOtp(cleanMobile, cleanOtp) !== otpRow.otpCodeHash) {
+        return res.status(400).json({ error: 'Invalid OTP code.' });
+      }
+      const drafts = (await listApplications(mongoDb, tenant.id)).filter(
+        (a) => a.mobile === cleanMobile && (a.status === 'draft' || a.status === 'payment_verifying')
+      );
+      if (!drafts[0]) return res.status(404).json({ error: 'No active draft found.' });
+      res.json({ draftToken: drafts[0].draftToken, drafts });
+    } catch {
+      res.status(500).json({ error: 'Failed to verify OTP.' });
+    }
+  });
+
+  // Super Admin Tenants & Integrations
+  app.get('/api/super-admin/tenants', requireAuth, requireAdmin, requireSuperAdmin, async (_req, res) => {
+    try {
+      const { mongoDb } = await getCtx();
+      const [allTenants, allApps, allJobs] = await Promise.all([
+        listTenants(mongoDb),
+        listApplications(mongoDb),
+        listJobs(mongoDb),
+      ]);
+      const today = new Date().toISOString().slice(0, 10);
+      const in30Days = new Date(Date.now() + 30 * 86400000).toISOString().slice(0, 10);
+      const enriched: Array<Record<string, any>> = allTenants.map((t) => {
+        const apps = allApps.filter((a) => a.tenantId === t.id);
+        const verified = apps.filter((a) => a.status === 'verified').length;
+        const pending = apps.filter(
+          (a) => a.status === 'submitted_pending' || a.status === 'payment_verifying'
+        ).length;
+        const paidCount = apps.filter(
+          (a) => a.paymentMethod && a.paymentStatus !== 'unpaid' && a.paymentStatus !== 'rejected'
+        ).length;
+        return {
+          ...sanitizeTenant(t),
+          applicantCount: apps.length,
+          verifiedCount: verified,
+          pendingCount: pending,
+          activeJobCount: allJobs.filter((j) => j.tenantId === t.id && j.isActive).length,
+          revenueBdt: paidCount * (t.feeAmount || 500),
+        };
+      });
+
+      const platformStats = {
+        totalOrgs: enriched.length,
+        activeSubs: enriched.filter((t) => t.subscriptionStatus === 'Active' && t.subscriptionExpiry >= today).length,
+        suspendedSubs: enriched.filter((t) => t.subscriptionStatus !== 'Active' || t.subscriptionExpiry < today).length,
+        expiringSoonCount: enriched.filter(
+          (t) => t.subscriptionStatus === 'Active' && t.subscriptionExpiry >= today && t.subscriptionExpiry <= in30Days
+        ).length,
+        totalApplicants: enriched.reduce((s, t) => s + t.applicantCount, 0),
+        totalVerified: enriched.reduce((s, t) => s + t.verifiedCount, 0),
+        totalPending: enriched.reduce((s, t) => s + t.pendingCount, 0),
+        totalRevenueBdt: enriched.reduce((s, t) => s + t.revenueBdt, 0),
+        totalActiveJobs: enriched.reduce((s, t) => s + t.activeJobCount, 0),
+      };
+
+      const tenantMap = new Map(allTenants.map((t) => [t.id, t]));
+      const jobMap = new Map(allJobs.map((j) => [j.id, j]));
+      const recentGlobalApps = allApps
+        .filter((a) => a.status !== 'draft')
+        .slice(0, 25)
+        .map((a) => {
+          const t = tenantMap.get(a.tenantId);
+          const j = a.jobPostId ? jobMap.get(a.jobPostId) : null;
+          const rawNid = String(a.nid || '');
+          const maskedNid = rawNid.length > 4 ? `${'*'.repeat(rawNid.length - 4)}${rawNid.slice(-4)}` : rawNid;
+          return {
+            id: a.id,
+            tenantId: a.tenantId,
+            tenantNameEn: t?.nameEn || '',
+            tenantPrefix: t?.idPrefix || '',
+            applicationCode: a.applicationCode,
+            fullName: a.fullName,
+            nid: maskedNid,
+            mobile: a.mobile,
+            district: a.district,
+            jobTitleEn: j?.titleEn || '',
+            paymentMethod: a.paymentMethod,
+            trxId: a.trxId,
+            feeAmount: t?.feeAmount || 0,
+            status: a.status,
+            paymentStatus: a.paymentStatus,
+            submittedAt: a.submittedAt || a.updatedAt,
+          };
+        });
+
+      res.json({ tenants: enriched, platformStats, recentGlobalApps });
+    } catch {
+      res.status(500).json({ error: 'Failed to load client organizations.' });
+    }
+  });
+
+  app.get('/api/super-admin/tenants/:id/overview', requireAuth, requireAdmin, requireSuperAdmin, async (req, res) => {
+    const { mongoDb } = await getCtx();
+    const id = Number(req.params.id);
+    const allTenants = await listTenants(mongoDb);
+    const tenant = allTenants.find((t) => t.id === id);
+    if (!tenant) return res.status(404).json({ error: 'Organization not found.' });
+    const [jobs, apps] = await Promise.all([listJobs(mongoDb, id), listApplications(mongoDb, id)]);
+    let gateways: PaymentChannel[] = [];
+    try {
+      gateways = JSON.parse(tenant.paymentConfigJson);
+    } catch {
+      gateways = [];
+    }
+    res.json({
+      tenant: sanitizeTenant(tenant),
+      jobs: jobs.map(({ _id: _, ...j }) => ({
+        ...j,
+        applicantCount: apps.filter((a) => a.jobPostId === j.id).length,
+      })),
+      gateways,
+      recentApps: apps.slice(0, 15).map((a) => ({
+        id: a.id,
+        applicationCode: a.applicationCode,
+        fullName: a.fullName,
+        nid: a.nid ? `${'*'.repeat(Math.max(0, a.nid.length - 4))}${a.nid.slice(-4)}` : '',
+        mobile: a.mobile,
+        district: a.district,
+        paymentMethod: a.paymentMethod,
+        trxId: a.trxId,
+        status: a.status,
+        paymentStatus: a.paymentStatus,
+        examSeatPlan: a.examSeatPlan,
+        submittedAt: a.submittedAt || a.updatedAt,
+      })),
+      summary: {
+        totalApps: apps.length,
+        verifiedApps: apps.filter((a) => a.status === 'verified').length,
+        pendingApps: apps.filter((a) => a.status === 'submitted_pending' || a.status === 'payment_verifying').length,
+        rejectedApps: apps.filter((a) => a.status === 'rejected').length,
+      },
+    });
+  });
+
+  app.post('/api/super-admin/tenants', requireAuth, requireAdmin, requireSuperAdmin, async (req, res) => {
+    const { mongoDb } = await getCtx();
+    const parsed = superAdminTenantSchema.safeParse(req.body);
+    if (!parsed.success) return res.status(400).json({ error: parsed.error.issues[0]?.message });
+    if (!parsed.data.adminPassword || parsed.data.adminPassword.length < 4) {
+      return res.status(400).json({ error: 'Admin password required.' });
+    }
+    if (!isSafeAssetOrHttpUrl(parsed.data.logoUrl)) return res.status(400).json({ error: 'Invalid logo URL.' });
+    const coverUrl = parsed.data.coverImageUrl || '/src/assets/images/hero_bank_headquarters_1796766580363.jpg';
+    if (!isSafeAssetOrHttpUrl(coverUrl)) return res.status(400).json({ error: 'Invalid cover image URL.' });
+
+    const newId = await nextSequence(mongoDb, 'tenants');
+    const created = {
+      id: newId,
+      ...parsed.data,
+      coverImageUrl: coverUrl,
+      idPrefix: parsed.data.idPrefix.toUpperCase(),
+      faviconUrl: parsed.data.logoUrl,
+      retentionNoticeBn: 'AES-256 এনক্রিপ্টেড ভল্টে সংরক্ষিত।',
+      retentionNoticeEn: 'Encrypted at rest via AES-256.',
+      appSequence: 100,
+      adminPasswordHash: hashPassword(parsed.data.adminPassword),
+      paymentConfigJson: JSON.stringify([
+        {
+          id: 'gw-bkash',
+          method: 'bKash',
+          accountNumber: '01700-000000',
+          accountType: 'Merchant (Payment)',
+          badgeColor: '#E2136E',
+          isActive: true,
+          instructionsBn: 'বিকাশ পেমেন্টের মাধ্যমে ফি পরিশোধ করুন।',
+          instructionsEn: 'Pay via bKash Merchant.',
+        },
+      ]),
+      customFieldsJson: JSON.stringify({
+        requireFatherName: true,
+        requireMotherName: true,
+        requireAddress: true,
+        showExpectedSalary: false,
+        requireExperience: false,
+      }),
+      createdAt: new Date().toISOString(),
+    };
+    const defaultJob = {
+      id: await nextSequence(mongoDb, 'job_posts'),
+      tenantId: newId,
+      code: `${created.idPrefix}-2026-01`,
+      titleBn: 'ম্যানেজমেন্ট ট্রেইনি / অফিসার',
+      titleEn: 'Management Trainee / Officer',
+      departmentBn: 'সাধারণ ও কর্পোরেট বিভাগ',
+      departmentEn: 'General & Corporate Operations',
+      circularSummaryBn: `${created.nameBn}-এ দক্ষ ও উদ্যমী স্নাতকদের জন্য অফিশিয়াল নিয়োগ বিজ্ঞপ্তি।`,
+      circularSummaryEn: `Official recruitment opening for graduates at ${created.nameEn}.`,
+      educationReqBn: 'স্নাতক / স্নাতকোত্তর ডিগ্রি',
+      educationReqEn: 'Bachelor or Master degree from a recognized university',
+      experienceReqBn: 'অভিজ্ঞতা অগ্রাধিকারযোগ্য',
+      experienceReqEn: 'Fresh graduates or experienced candidates encouraged',
+      ageLimitBn: 'সর্বোচ্চ ৩০ বছর',
+      ageLimitEn: 'Maximum 30 years',
+      salaryRangeBn: 'প্রতিষ্ঠানের বেতন কাঠামো অনুযায়ী',
+      salaryRangeEn: 'Competitive institutional package',
+      vacancies: 25,
+      deadlineDate: new Date(Date.now() + parsed.data.deadlineDays * 86400000).toISOString().slice(0, 10),
+      isActive: true,
+    };
+
+    if (mongoDb) {
+      if (created.isActivePublic) {
+        await mongoDb.collection('tenants').updateMany({}, { $set: { isActivePublic: false } });
+      }
+      await mongoDb.collection('tenants').insertOne(created);
+      await mongoDb.collection('job_posts').insertOne(defaultJob);
+    } else {
+      const s = getEphemeralStore();
+      if (created.isActivePublic) s.tenants.forEach((t) => { t.isActivePublic = false; });
+      s.tenants.push(created);
+      s.jobPosts.push(defaultJob);
+    }
+    res.status(201).json({ tenant: sanitizeTenant(created) });
+  });
+
+  app.patch('/api/super-admin/tenants/:id', requireAuth, requireAdmin, requireSuperAdmin, async (req, res) => {
+    const { mongoDb } = await getCtx();
+    const id = Number(req.params.id);
+    const parsed = superAdminTenantSchema.safeParse(req.body);
+    if (!parsed.success) return res.status(400).json({ error: parsed.error.issues[0]?.message });
+    if (!isSafeAssetOrHttpUrl(parsed.data.logoUrl)) return res.status(400).json({ error: 'Invalid logo URL.' });
+    if (parsed.data.coverImageUrl && !isSafeAssetOrHttpUrl(parsed.data.coverImageUrl)) {
+      return res.status(400).json({ error: 'Invalid cover image URL.' });
+    }
+    const patch: Record<string, any> = {
+      ...parsed.data,
+      idPrefix: parsed.data.idPrefix.toUpperCase(),
+      faviconUrl: parsed.data.logoUrl,
+    };
+    if (parsed.data.adminPassword && parsed.data.adminPassword.length >= 4) {
+      patch.adminPasswordHash = hashPassword(parsed.data.adminPassword);
+    }
+    delete patch.adminPassword;
+
+    if (mongoDb) {
+      if (parsed.data.isActivePublic) {
+        await mongoDb.collection('tenants').updateMany({}, { $set: { isActivePublic: false } });
+      }
+      await mongoDb.collection('tenants').updateOne({ id }, { $set: patch });
+      const updated = await mongoDb.collection('tenants').findOne({ id });
+      if (!updated) return res.status(404).json({ error: 'Organization not found.' });
+      return res.json({ tenant: sanitizeTenant(updated) });
+    }
+    const s = getEphemeralStore();
+    if (parsed.data.isActivePublic) s.tenants.forEach((t) => { t.isActivePublic = false; });
+    const row = s.tenants.find((t) => t.id === id);
+    if (!row) return res.status(404).json({ error: 'Organization not found.' });
+    Object.assign(row, patch);
+    res.json({ tenant: sanitizeTenant(row) });
+  });
+
+  app.patch('/api/super-admin/tenants/:id/subscription', requireAuth, requireAdmin, requireSuperAdmin, async (req, res) => {
+    const { mongoDb } = await getCtx();
+    const id = Number(req.params.id);
+    const parsed = superAdminSubscriptionSchema.safeParse(req.body);
+    if (!parsed.success) return res.status(400).json({ error: parsed.error.issues[0]?.message });
+    if (mongoDb) {
+      await mongoDb.collection('tenants').updateOne({ id }, { $set: parsed.data });
+      const updated = await mongoDb.collection('tenants').findOne({ id });
+      return res.json({ tenant: sanitizeTenant(updated!) });
+    }
+    const t = getEphemeralStore().tenants.find((x) => x.id === id);
+    if (!t) return res.status(404).json({ error: 'Organization not found.' });
+    Object.assign(t, parsed.data);
+    res.json({ tenant: sanitizeTenant(t) });
+  });
+
+  app.post('/api/super-admin/tenants/:id/activate', requireAuth, requireAdmin, requireSuperAdmin, async (req, res) => {
+    try {
+      const { mongoDb } = await getCtx();
+      const id = Number(req.params.id);
+      if (mongoDb) {
+        await mongoDb.collection('tenants').updateMany({}, { $set: { isActivePublic: false } });
+        await mongoDb.collection('tenants').updateOne({ id }, { $set: { isActivePublic: true } });
+        const t = await mongoDb.collection('tenants').findOne({ id });
+        if (!t) return res.status(404).json({ error: 'Organization not found.' });
+        return res.json({ tenant: sanitizeTenant(t) });
+      }
+      const s = getEphemeralStore();
+      s.tenants.forEach((t) => { t.isActivePublic = t.id === id; });
+      const t = s.tenants.find((x) => x.id === id);
+      if (!t) return res.status(404).json({ error: 'Organization not found.' });
+      res.json({ tenant: sanitizeTenant(t) });
+    } catch {
+      res.status(500).json({ error: 'Failed to switch active portal.' });
+    }
+  });
+
+  app.delete('/api/super-admin/tenants/:id', requireAuth, requireAdmin, requireSuperAdmin, async (req, res) => {
+    const { mongoDb } = await getCtx();
+    const id = Number(req.params.id);
+    const all = await listTenants(mongoDb);
+    if (all.length <= 1) return res.status(400).json({ error: 'At least one organization must remain.' });
+    const target = all.find((t) => t.id === id);
+    if (!target) return res.status(404).json({ error: 'Organization not found.' });
+
+    if (mongoDb) {
+      await mongoDb.collection('tenants').deleteOne({ id });
+      if (target.isActivePublic) {
+        const fallback = all.find((t) => t.id !== id);
+        if (fallback) await mongoDb.collection('tenants').updateOne({ id: fallback.id }, { $set: { isActivePublic: true } });
+      }
+    } else {
+      const s = getEphemeralStore();
+      s.tenants = s.tenants.filter((t) => t.id !== id);
+      if (target.isActivePublic && s.tenants[0]) s.tenants[0].isActivePublic = true;
+    }
+    res.json({ ok: true });
+  });
+
+  app.post('/api/super-admin/reset-demo', requireAuth, requireAdmin, requireSuperAdmin, async (_req, res) => {
+    const { mongoDb } = await getCtx();
+    const fresh = buildInitialSeedData();
+    if (mongoDb) {
+      await Promise.all([
+        mongoDb.collection('tenants').deleteMany({}),
+        mongoDb.collection('job_posts').deleteMany({}),
+        mongoDb.collection('applications').deleteMany({}),
+      ]);
+      await mongoDb.collection('tenants').insertMany(fresh.tenants);
+      await mongoDb.collection('job_posts').insertMany(fresh.jobPosts);
+      await mongoDb.collection('applications').insertMany(fresh.applications);
+      return res.json({ ok: true, tenants: fresh.tenants.map((t) => sanitizeTenant(t)) });
+    }
+    global._ephemeralStore = fresh;
+    res.json({ ok: true, tenants: fresh.tenants.map((t) => sanitizeTenant(t)) });
+  });
+
+  // Super Admin MongoDB integration CRUD
+  app.get('/api/super-admin/integrations/mongodb', requireAuth, requireAdmin, requireSuperAdmin, async (_req, res) => {
+    const { mongoDb } = await getCtx();
+    const row = await getStandaloneIntegrationRow(mongoDb, 'platform', null);
+    res.json({ integration: buildStandaloneMongoStatus(row, 'platform', null) });
+  });
+
+  app.post('/api/super-admin/integrations/mongodb/test', requireAuth, requireAdmin, requireSuperAdmin, async (req, res) => {
+    const { mongoDb } = await getCtx();
+    const parsed = mongoConfigSchema.safeParse(req.body);
+    if (!parsed.success) return res.status(400).json({ error: parsed.error.issues[0]?.message });
+    const row = await getStandaloneIntegrationRow(mongoDb, 'platform', null);
+    const uri = parsed.data.uri?.trim() || (row?.encryptedUri ? decryptDocumentPayload(row.encryptedUri) : '') || getEnvMongoUri();
+    if (!uri) return res.status(400).json({ error: 'Enter your MongoDB Atlas URI first.' });
+    const result = await testMongoConnection(uri, parsed.data.databaseName);
+    if (!result.ok) return res.status(400).json({ ok: false, error: result.error });
+    res.json({ ok: true, latencyMs: result.latencyMs, collectionsCount: result.collectionsCount, maskedUri: maskMongoUri(uri) });
+  });
+
+  app.post('/api/super-admin/integrations/mongodb/save', requireAuth, requireAdmin, requireSuperAdmin, async (req, res) => {
+    try {
+      const { mongoDb } = await getCtx();
+      const parsed = mongoConfigSchema.safeParse(req.body);
+      if (!parsed.success) return res.status(400).json({ error: parsed.error.issues[0]?.message });
+      const row = await getStandaloneIntegrationRow(mongoDb, 'platform', null);
+      const uri = parsed.data.uri?.trim() || (row?.encryptedUri ? decryptDocumentPayload(row.encryptedUri) : '') || getEnvMongoUri();
+      if (!uri) return res.status(400).json({ error: 'MongoDB Atlas connection URI is required.' });
+      const ping = await testMongoConnection(uri, parsed.data.databaseName);
+      if (!ping.ok) return res.status(400).json({ error: ping.error });
+
+      const now = new Date().toISOString();
+      let syncStats: any = null;
+      if (parsed.data.syncNow) {
+        syncStats = await runStandaloneSyncToMongo({
+          sourceMongoDb: mongoDb,
+          uri,
+          databaseName: parsed.data.databaseName,
+          collectionPrefix: parsed.data.collectionPrefix,
+          tenantId: null,
+        });
+      }
+
+      const savedDoc = {
+        scope: 'platform',
+        tenantId: null,
+        encryptedUri: encryptDocumentPayload(uri),
+        maskedUri: maskMongoUri(uri),
+        databaseName: parsed.data.databaseName,
+        collectionPrefix: parsed.data.collectionPrefix,
+        autoSync: parsed.data.autoSync,
+        status: 'connected',
+        lastError: null,
+        lastTestedAt: now,
+        lastSyncedAt: syncStats ? now : row?.lastSyncedAt || null,
+        lastSyncSummary: syncStats ? JSON.stringify(syncStats) : row?.lastSyncSummary || null,
+        updatedAt: now,
+      };
+      if (mongoDb) {
+        await mongoDb.collection('mongo_integrations').updateOne({ scope: 'platform', tenantId: null }, { $set: savedDoc }, { upsert: true });
+      } else {
+        const s = getEphemeralStore();
+        s.mongoIntegrations = s.mongoIntegrations.filter((i) => !(i.scope === 'platform' && i.tenantId === null));
+        s.mongoIntegrations.push(savedDoc);
+      }
+      res.json({ integration: buildStandaloneMongoStatus(savedDoc, 'platform', null), latencyMs: ping.latencyMs, syncStats });
+    } catch (error) {
+      res.status(500).json({ error: formatMongoError(error) });
+    }
+  });
+
+  app.post('/api/super-admin/integrations/mongodb/sync', requireAuth, requireAdmin, requireSuperAdmin, async (_req, res) => {
+    try {
+      const { mongoDb } = await getCtx();
+      const row = await getStandaloneIntegrationRow(mongoDb, 'platform', null);
+      const uri = (row?.encryptedUri ? decryptDocumentPayload(row.encryptedUri) : '') || getEnvMongoUri();
+      if (!uri) return res.status(400).json({ error: 'MongoDB is not connected yet. Configure URI first.' });
+      const syncStats = await runStandaloneSyncToMongo({
+        sourceMongoDb: mongoDb,
+        uri,
+        databaseName: row?.databaseName || getMongoDbName(),
+        collectionPrefix: row?.collectionPrefix || '',
+        tenantId: null,
+      });
+      res.json({ syncStats, integration: buildStandaloneMongoStatus(row, 'platform', null) });
+    } catch (error) {
+      res.status(500).json({ error: formatMongoError(error) });
+    }
+  });
+
+  app.delete('/api/super-admin/integrations/mongodb', requireAuth, requireAdmin, requireSuperAdmin, async (_req, res) => {
+    const { mongoDb } = await getCtx();
+    if (mongoDb) {
+      await mongoDb.collection('mongo_integrations').deleteMany({ scope: 'platform', tenantId: null });
+    } else {
+      const s = getEphemeralStore();
+      s.mongoIntegrations = s.mongoIntegrations.filter((i) => !(i.scope === 'platform' && i.tenantId === null));
+    }
+    res.json({ integration: buildStandaloneMongoStatus(null, 'platform', null) });
+  });
+
+  // Client Admin Profile & Core Routes
+  app.get('/api/admin/me', requireAuth, requireAdmin, async (req: AuthRequest, res) => {
+    try {
+      const { mongoDb } = await getCtx();
+      const allTenants = await listTenants(mongoDb);
+      const scopedTenant = req.adminUser?.tenantId
+        ? allTenants.find((t) => t.id === req.adminUser!.tenantId) || null
+        : allTenants.find((t) => t.isActivePublic) || allTenants[0] || null;
+      res.json({
+        user: req.adminUser,
+        tenant: scopedTenant ? sanitizeTenant(scopedTenant) : null,
+        tenants:
+          req.adminUser?.role === 'super_admin'
+            ? allTenants.map((t) => sanitizeTenant(t))
+            : scopedTenant
+            ? [sanitizeTenant(scopedTenant)]
+            : [],
+      });
+    } catch {
+      res.status(500).json({ error: 'Failed to load admin profile.' });
+    }
+  });
+
+  app.get('/api/admin/tenants', requireAuth, requireAdmin, async (req: AuthRequest, res) => {
+    const { mongoDb } = await getCtx();
+    const all = await listTenants(mongoDb);
+    const list = req.adminUser?.tenantId ? all.filter((t) => t.id === req.adminUser!.tenantId) : all;
+    res.json({ tenants: list.map((t) => sanitizeTenant(t)) });
+  });
+
+  app.get('/api/admin/dashboard', requireAuth, requireAdmin, async (req: AuthRequest, res) => {
+    try {
+      const { mongoDb } = await getCtx();
+      const tenantId = req.adminUser?.tenantId || Number(req.query.tenantId) || 1;
+      const allTenants = await listTenants(mongoDb);
+      const tenantFeeMap = new Map(allTenants.map((t) => [t.id, t.feeAmount]));
+      const [allApps, scopedJobs] = await Promise.all([
+        listApplications(mongoDb, tenantId),
+        listJobs(mongoDb, tenantId),
+      ]);
+
+      const verified = allApps.filter((a) => a.status === 'verified').length;
+      const pendingPayments = allApps.filter(
+        (a) => a.paymentStatus === 'verifying' || a.status === 'payment_verifying'
+      ).length;
+      const submittedPending = allApps.filter((a) => a.status === 'submitted_pending').length;
+      const rejected = allApps.filter((a) => a.status === 'rejected').length;
+
+      const trxCounts = new Map<string, number>();
+      for (const a of allApps) {
+        if (a.trxId && a.status !== 'rejected') {
+          const k = String(a.trxId).trim().toUpperCase();
+          trxCounts.set(k, (trxCounts.get(k) || 0) + 1);
+        }
+      }
+      const duplicateTrxIds = Array.from(trxCounts.entries())
+        .filter(([, cnt]) => cnt > 1)
+        .map(([trx]) => trx);
+
+      let totalRevenueBdt = 0;
+      let verifiedRevenueBdt = 0;
+      const gatewayStats = new Map<string, { method: string; count: number; revenueBdt: number }>();
+      for (const a of allApps) {
+        if (!a.paymentMethod || a.paymentStatus === 'unpaid' || a.paymentStatus === 'rejected') continue;
+        const fee = tenantFeeMap.get(a.tenantId) ?? 500;
+        totalRevenueBdt += fee;
+        if (a.paymentStatus === 'approved' || a.status === 'verified') verifiedRevenueBdt += fee;
+        const key = String(a.paymentMethod).trim();
+        const prev = gatewayStats.get(key) || { method: key, count: 0, revenueBdt: 0 };
+        prev.count += 1;
+        prev.revenueBdt += fee;
+        gatewayStats.set(key, prev);
+      }
+
+      const eduBuckets = new Map<string, number>();
+      for (const a of allApps) {
+        if (!a.educationJson) continue;
+        try {
+          const list = JSON.parse(a.educationJson) as Array<{ degree?: string }>;
+          const top = (list[0]?.degree || '').toLowerCase();
+          const label = /(mba|msc|m\.sc|mss|ma|master)/i.test(top)
+            ? 'Masters / MBA'
+            : /(bsc|b\.sc|eng|cse|eee)/i.test(top)
+            ? 'B.Sc / Engineering'
+            : /(bba|bss|ba|b\.com|hon|bachelor)/i.test(top)
+            ? 'BBA / Honours / Bachelor'
+            : 'Other / Diploma';
+          eduBuckets.set(label, (eduBuckets.get(label) || 0) + 1);
+        } catch {}
+      }
+
+      const districtMap = new Map<string, number>();
+      for (const a of allApps) {
+        const d = (a.district || 'Unspecified').trim();
+        districtMap.set(d, (districtMap.get(d) || 0) + 1);
+      }
+
+      const dailyMap = new Map<string, number>();
+      for (let i = 6; i >= 0; i--) {
+        dailyMap.set(new Date(Date.now() - i * 86400000).toISOString().slice(0, 10), 0);
+      }
+      for (const a of allApps) {
+        if (a.createdAt) {
+          const key = new Date(a.createdAt).toISOString().slice(0, 10);
+          if (dailyMap.has(key)) dailyMap.set(key, (dailyMap.get(key) || 0) + 1);
+        }
+      }
+
+      res.json({
+        metrics: {
+          total: allApps.length,
+          pendingPayments,
+          submittedPending,
+          verified,
+          rejected,
+          duplicateTrxCount: duplicateTrxIds.length,
+          totalRevenueBdt,
+          verifiedRevenueBdt,
+        },
+        gatewayBreakdown: Array.from(gatewayStats.values()).sort((a, b) => b.revenueBdt - a.revenueBdt),
+        educationBreakdown: Array.from(eduBuckets.entries())
+          .map(([label, count]) => ({ label, count }))
+          .sort((a, b) => b.count - a.count),
+        districtBreakdown: Array.from(districtMap.entries())
+          .map(([district, count]) => ({ district, count }))
+          .sort((a, b) => b.count - a.count)
+          .slice(0, 8),
+        positionBreakdown: scopedJobs.map((j) => {
+          const jobApps = allApps.filter((a) => a.jobPostId === j.id);
+          return {
+            jobId: j.id,
+            code: j.code,
+            titleBn: j.titleBn,
+            titleEn: j.titleEn,
+            vacancies: j.vacancies,
+            isActive: j.isActive,
+            applicantCount: jobApps.length,
+            verifiedCount: jobApps.filter((a) => a.status === 'verified').length,
+          };
+        }),
+        duplicateTrxIds,
+        funnel: [1, 2, 3, 4, 5, 6].map((step) => ({
+          step,
+          count: allApps.filter((a) => (a.maxStepReached || 0) >= step).length,
+        })),
+        daily: Array.from(dailyMap.entries()).map(([date, count]) => ({ date, count })),
+      });
+    } catch {
+      res.status(500).json({ error: 'Failed to load dashboard metrics.' });
+    }
+  });
+
+  app.get('/api/admin/applications', requireAuth, requireAdmin, async (req: AuthRequest, res) => {
+    try {
+      const { mongoDb } = await getCtx();
+      const tenantId = req.adminUser?.tenantId || (req.query.tenantId ? Number(req.query.tenantId) : undefined);
+      const status = String(req.query.status || 'all');
+      const jobFilter = req.query.jobPostId ? Number(req.query.jobPostId) : null;
+      const districtFilter = String(req.query.district || '').trim();
+      const gatewayFilter = String(req.query.paymentMethod || '').trim();
+      const duplicatesOnly = req.query.duplicatesOnly === 'true';
+      const q = String(req.query.q || '').trim().toLowerCase();
+
+      const [rawApps, allTenants, allJobs] = await Promise.all([
+        listApplications(mongoDb, tenantId),
+        listTenants(mongoDb),
+        listJobs(mongoDb, tenantId),
+      ]);
+      const tenantMap = new Map(allTenants.map((t) => [t.id, t]));
+      const jobMap = new Map(allJobs.map((j) => [j.id, j]));
+
+      const trxCounts = new Map<string, number>();
+      for (const r of rawApps) {
+        if (r.trxId && r.status !== 'rejected') {
+          const k = String(r.trxId).trim().toUpperCase();
+          trxCounts.set(k, (trxCounts.get(k) || 0) + 1);
+        }
+      }
+
+      const availableDistricts = Array.from(new Set(rawApps.map((a) => (a.district || '').trim()).filter(Boolean))).sort();
+      const availableGateways = Array.from(new Set(rawApps.map((a) => (a.paymentMethod || '').trim()).filter(Boolean))).sort();
+
+      const enriched = rawApps
+        .map(({ _id: _, ...r }) => {
+          const t = tenantMap.get(r.tenantId);
+          const j = r.jobPostId ? jobMap.get(r.jobPostId) : null;
+          const trxKey = r.trxId ? String(r.trxId).trim().toUpperCase() : '';
+          return {
+            ...r,
+            tenantNameBn: t?.nameBn || '',
+            tenantNameEn: t?.nameEn || '',
+            jobTitleBn: j?.titleBn || '',
+            jobTitleEn: j?.titleEn || '',
+            isDuplicateTrx: Boolean(trxKey && (trxCounts.get(trxKey) || 0) > 1),
+          };
+        })
+        .filter((r) => (status === 'all' ? true : r.status === status))
+        .filter((r) => (jobFilter ? r.jobPostId === jobFilter : true))
+        .filter((r) => (districtFilter ? (r.district || '').toLowerCase() === districtFilter.toLowerCase() : true))
+        .filter((r) => (gatewayFilter ? (r.paymentMethod || '').toLowerCase() === gatewayFilter.toLowerCase() : true))
+        .filter((r) => (duplicatesOnly ? r.isDuplicateTrx : true))
+        .filter((r) =>
+          !q
+            ? true
+            : String(r.applicationCode || '').toLowerCase().includes(q) ||
+              String(r.fullName || '').toLowerCase().includes(q) ||
+              String(r.mobile || '').toLowerCase().includes(q) ||
+              String(r.trxId || '').toLowerCase().includes(q) ||
+              String(r.nid || '').toLowerCase().includes(q) ||
+              String(r.district || '').toLowerCase().includes(q)
+        );
+
+      res.json({ applications: enriched, availableDistricts, availableGateways });
+    } catch {
+      res.status(500).json({ error: 'Failed to load applications.' });
+    }
+  });
+
+  app.post('/api/admin/applications/bulk', requireAuth, requireAdmin, async (req: AuthRequest, res) => {
+    const { mongoDb } = await getCtx();
+    const parsed = bulkApplicationUpdateSchema.safeParse(req.body);
+    if (!parsed.success) return res.status(400).json({ error: parsed.error.issues[0]?.message });
+    const patch: Record<string, any> = { updatedAt: new Date().toISOString() };
+    if (parsed.data.status) patch.status = parsed.data.status;
+    if (parsed.data.paymentStatus) patch.paymentStatus = parsed.data.paymentStatus;
+    if (parsed.data.examSeatPlan) patch.examSeatPlan = parsed.data.examSeatPlan;
+    if (parsed.data.adminNotes) patch.adminNotes = parsed.data.adminNotes;
+    if (mongoDb) {
+      const r = await mongoDb.collection('applications').updateMany({ id: { $in: parsed.data.ids } }, { $set: patch });
+      return res.json({ updatedCount: r.modifiedCount });
+    }
+    let count = 0;
+    for (const a of getEphemeralStore().applications) {
+      if (parsed.data.ids.includes(a.id)) {
+        Object.assign(a, patch);
+        count++;
+      }
+    }
+    res.json({ updatedCount: count });
+  });
+
+  app.get('/api/admin/applications/export/csv', requireAuth, requireAdmin, async (req: AuthRequest, res) => {
+    const { mongoDb } = await getCtx();
+    const tenantId = req.adminUser?.tenantId || Number(req.query.tenantId) || 1;
+    const rows = await listApplications(mongoDb, tenantId);
+    const header = 'Application ID,Full Name,District,Mobile,Email,Payment Gateway,TrxID,Status';
+    const lines = rows.map((r) =>
+      [r.applicationCode, r.fullName, r.district, r.mobile, r.email, r.paymentMethod, r.trxId, r.status]
+        .map(sanitizeCsvCell)
+        .join(',')
+    );
+    res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+    res.setHeader('Content-Disposition', 'attachment; filename="applications.csv"');
+    res.send('\uFEFF' + [header, ...lines].join('\n'));
+  });
+
+  app.get('/api/admin/applications/:id', requireAuth, requireAdmin, async (req: AuthRequest, res) => {
+    const { mongoDb } = await getCtx();
+    const id = Number(req.params.id);
+    const appRow = mongoDb
+      ? await mongoDb.collection('applications').findOne({ id })
+      : getEphemeralStore().applications.find((a) => a.id === id);
+    if (!appRow) return res.status(404).json({ error: 'Application not found.' });
+    const docs = mongoDb
+      ? await mongoDb.collection('application_documents').find({ applicationId: id }).toArray()
+      : getEphemeralStore().documents.filter((d) => d.applicationId === id);
+    const decryptedDocs = docs.map((d) => {
+      let dataUri = '';
+      try {
+        dataUri = `data:${d.mimeType};base64,${decryptDocumentPayload(d.encryptedData)}`;
+      } catch {
+        dataUri = '';
+      }
+      return { id: d.id, docType: d.docType, fileName: d.fileName, mimeType: d.mimeType, fileSize: d.fileSize, dataUri };
+    });
+    const { _id: _, ...clean } = appRow;
+    res.json({ application: clean, documents: decryptedDocs });
+  });
+
+  app.patch('/api/admin/applications/:id/status', requireAuth, requireAdmin, async (req: AuthRequest, res) => {
+    const { mongoDb } = await getCtx();
+    const id = Number(req.params.id);
+    const { status, paymentStatus, adminNotes, examSeatPlan } = req.body || {};
+    const patch = {
+      ...(status ? { status } : {}),
+      ...(paymentStatus ? { paymentStatus } : {}),
+      ...(typeof adminNotes === 'string' ? { adminNotes } : {}),
+      ...(typeof examSeatPlan === 'string' ? { examSeatPlan } : {}),
+      updatedAt: new Date().toISOString(),
+    };
+    if (mongoDb) {
+      await mongoDb.collection('applications').updateOne({ id }, { $set: patch });
+      const updated = await mongoDb.collection('applications').findOne({ id });
+      return res.json({ application: updated });
+    }
+    const row = getEphemeralStore().applications.find((a) => a.id === id);
+    if (!row) return res.status(404).json({ error: 'Application not found.' });
+    Object.assign(row, patch);
+    res.json({ application: row });
+  });
+
+  const updateTenantSettingsHandler = async (req: AuthRequest, res: any) => {
+    const { mongoDb } = await getCtx();
+    const id = Number(req.params.id);
+    if (req.adminUser?.tenantId && id !== req.adminUser.tenantId) return res.status(403).json({ error: 'Forbidden.' });
+    const parsed = tenantSettingsSchema.safeParse(req.body);
+    if (!parsed.success) return res.status(400).json({ error: parsed.error.issues[0]?.message });
+    if (!isSafeAssetOrHttpUrl(parsed.data.logoUrl)) return res.status(400).json({ error: 'Invalid logo URL.' });
+    if (parsed.data.coverImageUrl && !isSafeAssetOrHttpUrl(parsed.data.coverImageUrl)) {
+      return res.status(400).json({ error: 'Invalid cover image URL.' });
+    }
+
+    const patch: Record<string, any> = {
+      nameBn: parsed.data.nameBn,
+      nameEn: parsed.data.nameEn,
+      taglineBn: parsed.data.taglineBn,
+      taglineEn: parsed.data.taglineEn,
+      logoUrl: parsed.data.logoUrl,
+      faviconUrl: parsed.data.logoUrl,
+      primaryColor: parsed.data.primaryColor,
+      navyColor: parsed.data.navyColor,
+      idPrefix: parsed.data.idPrefix.toUpperCase(),
+      feeAmount: parsed.data.feeAmount,
+      deadlineDays: parsed.data.deadlineDays,
+      contactWindowBn: parsed.data.contactWindowBn,
+      contactWindowEn: parsed.data.contactWindowEn,
+      paymentConfigJson: JSON.stringify(parsed.data.paymentConfig),
+      customFieldsJson: JSON.stringify(parsed.data.customFields),
+    };
+    if (parsed.data.coverImageUrl) patch.coverImageUrl = parsed.data.coverImageUrl;
+    if (parsed.data.helplinePhone) patch.helplinePhone = parsed.data.helplinePhone;
+    if (parsed.data.helplineEmail) patch.helplineEmail = parsed.data.helplineEmail;
+    if (parsed.data.address) patch.address = parsed.data.address;
+
+    if (mongoDb) {
+      await mongoDb.collection('tenants').updateOne({ id }, { $set: patch });
+      const updated = await mongoDb.collection('tenants').findOne({ id });
+      return res.json({ tenant: sanitizeTenant(updated!) });
+    }
+    const t = getEphemeralStore().tenants.find((x) => x.id === id);
+    if (!t) return res.status(404).json({ error: 'Tenant not found.' });
+    Object.assign(t, patch);
+    res.json({ tenant: sanitizeTenant(t) });
+  };
+  app.patch('/api/admin/tenants/:id', requireAuth, requireAdmin, updateTenantSettingsHandler);
+  app.patch('/api/admin/tenants/:id/settings', requireAuth, requireAdmin, updateTenantSettingsHandler);
+
+  app.get('/api/admin/tenants/:id/jobs', requireAuth, requireAdmin, async (req: AuthRequest, res) => {
+    const { mongoDb } = await getCtx();
+    const id = Number(req.params.id);
+    if (req.adminUser?.tenantId && id !== req.adminUser.tenantId) return res.status(403).json({ error: 'Forbidden.' });
+    const jobs = await listJobs(mongoDb, id);
+    res.json({ jobs: jobs.map(({ _id: _, ...j }) => j) });
+  });
+
+  app.post('/api/admin/tenants/:id/jobs', requireAuth, requireAdmin, async (req: AuthRequest, res) => {
+    const { mongoDb } = await getCtx();
+    const id = Number(req.params.id);
+    if (req.adminUser?.tenantId && id !== req.adminUser.tenantId) return res.status(403).json({ error: 'Forbidden.' });
+    const parsed = jobPostSchema.safeParse(req.body);
+    if (!parsed.success) return res.status(400).json({ error: parsed.error.issues[0]?.message });
+    const newId = await nextSequence(mongoDb, 'job_posts');
+    const created = { id: newId, tenantId: id, ...parsed.data };
+    if (mongoDb) {
+      await mongoDb.collection('job_posts').insertOne(created);
+    } else {
+      getEphemeralStore().jobPosts.push(created);
+    }
+    res.status(201).json({ job: created });
+  });
+
+  app.patch('/api/admin/jobs/:id', requireAuth, requireAdmin, async (req: AuthRequest, res) => {
+    const { mongoDb } = await getCtx();
+    const id = Number(req.params.id);
+    const parsed = jobPostUpdateSchema.safeParse(req.body);
+    if (!parsed.success) return res.status(400).json({ error: parsed.error.issues[0]?.message });
+    if (mongoDb) {
+      await mongoDb.collection('job_posts').updateOne({ id }, { $set: parsed.data });
+      const updated = await mongoDb.collection('job_posts').findOne({ id });
+      return res.json({ job: updated });
+    }
+    const job = getEphemeralStore().jobPosts.find((j) => j.id === id);
+    if (!job) return res.status(404).json({ error: 'Job not found.' });
+    Object.assign(job, parsed.data);
+    res.json({ job });
+  });
+
+  app.delete('/api/admin/jobs/:id', requireAuth, requireAdmin, async (req: AuthRequest, res) => {
+    const { mongoDb } = await getCtx();
+    const id = Number(req.params.id);
+    if (mongoDb) {
+      await mongoDb.collection('job_posts').deleteOne({ id });
+    } else {
+      const s = getEphemeralStore();
+      s.jobPosts = s.jobPosts.filter((j) => j.id !== id);
+    }
+    res.json({ ok: true });
+  });
+
+  // Client Admin MongoDB integration CRUD
+  app.get('/api/admin/integrations/mongodb', requireAuth, requireAdmin, async (req: AuthRequest, res) => {
+    const tenantId = resolveScopedTenantIdForMongo(req);
+    if (!tenantId) return res.status(403).json({ error: 'Organization scope required.' });
+    const { mongoDb } = await getCtx();
+    const row = await getStandaloneIntegrationRow(mongoDb, 'tenant', tenantId);
+    res.json({ integration: buildStandaloneMongoStatus(row, 'tenant', tenantId) });
+  });
+
+  app.post('/api/admin/integrations/mongodb/test', requireAuth, requireAdmin, async (req: AuthRequest, res) => {
+    const tenantId = resolveScopedTenantIdForMongo(req);
+    if (!tenantId) return res.status(403).json({ error: 'Organization scope required or forbidden.' });
+    const { mongoDb } = await getCtx();
+    const parsed = mongoConfigSchema.safeParse(req.body);
+    if (!parsed.success) return res.status(400).json({ error: parsed.error.issues[0]?.message });
+    const row = await getStandaloneIntegrationRow(mongoDb, 'tenant', tenantId);
+    const uri = parsed.data.uri?.trim() || (row?.encryptedUri ? decryptDocumentPayload(row.encryptedUri) : '') || getEnvMongoUri();
+    if (!uri) return res.status(400).json({ error: 'Enter your MongoDB Atlas URI first.' });
+    const result = await testMongoConnection(uri, parsed.data.databaseName);
+    if (!result.ok) return res.status(400).json({ ok: false, error: result.error });
+    res.json({ ok: true, latencyMs: result.latencyMs, collectionsCount: result.collectionsCount, maskedUri: maskMongoUri(uri) });
+  });
+
+  app.post('/api/admin/integrations/mongodb/save', requireAuth, requireAdmin, async (req: AuthRequest, res) => {
+    try {
+      const tenantId = resolveScopedTenantIdForMongo(req);
+      if (!tenantId) return res.status(403).json({ error: 'Organization scope required or forbidden.' });
+      const { mongoDb } = await getCtx();
+      const parsed = mongoConfigSchema.safeParse(req.body);
+      if (!parsed.success) return res.status(400).json({ error: parsed.error.issues[0]?.message });
+      const row = await getStandaloneIntegrationRow(mongoDb, 'tenant', tenantId);
+      const uri = parsed.data.uri?.trim() || (row?.encryptedUri ? decryptDocumentPayload(row.encryptedUri) : '') || getEnvMongoUri();
+      if (!uri) return res.status(400).json({ error: 'MongoDB Atlas connection URI is required.' });
+      const ping = await testMongoConnection(uri, parsed.data.databaseName);
+      if (!ping.ok) return res.status(400).json({ error: ping.error });
+
+      const now = new Date().toISOString();
+      let syncStats: any = null;
+      if (parsed.data.syncNow) {
+        syncStats = await runStandaloneSyncToMongo({
+          sourceMongoDb: mongoDb,
+          uri,
+          databaseName: parsed.data.databaseName,
+          collectionPrefix: parsed.data.collectionPrefix,
+          tenantId,
+        });
+      }
+
+      const savedDoc = {
+        scope: 'tenant',
+        tenantId,
+        encryptedUri: encryptDocumentPayload(uri),
+        maskedUri: maskMongoUri(uri),
+        databaseName: parsed.data.databaseName,
+        collectionPrefix: parsed.data.collectionPrefix,
+        autoSync: parsed.data.autoSync,
+        status: 'connected',
+        lastError: null,
+        lastTestedAt: now,
+        lastSyncedAt: syncStats ? now : row?.lastSyncedAt || null,
+        lastSyncSummary: syncStats ? JSON.stringify(syncStats) : row?.lastSyncSummary || null,
+        updatedAt: now,
+      };
+      if (mongoDb) {
+        await mongoDb.collection('mongo_integrations').updateOne({ scope: 'tenant', tenantId }, { $set: savedDoc }, { upsert: true });
+      } else {
+        const s = getEphemeralStore();
+        s.mongoIntegrations = s.mongoIntegrations.filter((i) => !(i.scope === 'tenant' && i.tenantId === tenantId));
+        s.mongoIntegrations.push(savedDoc);
+      }
+      res.json({ integration: buildStandaloneMongoStatus(savedDoc, 'tenant', tenantId), latencyMs: ping.latencyMs, syncStats });
+    } catch (error) {
+      res.status(500).json({ error: formatMongoError(error) });
+    }
+  });
+
+  app.post('/api/admin/integrations/mongodb/sync', requireAuth, requireAdmin, async (req: AuthRequest, res) => {
+    try {
+      const tenantId = resolveScopedTenantIdForMongo(req);
+      if (!tenantId) return res.status(403).json({ error: 'Organization scope required or forbidden.' });
+      const { mongoDb } = await getCtx();
+      const row = await getStandaloneIntegrationRow(mongoDb, 'tenant', tenantId);
+      const uri = (row?.encryptedUri ? decryptDocumentPayload(row.encryptedUri) : '') || getEnvMongoUri();
+      if (!uri) return res.status(400).json({ error: 'Organization MongoDB is not configured yet.' });
+      const syncStats = await runStandaloneSyncToMongo({
+        sourceMongoDb: mongoDb,
+        uri,
+        databaseName: row?.databaseName || `org_${tenantId}_recruitment`,
+        collectionPrefix: row?.collectionPrefix || `org_${tenantId}_`,
+        tenantId,
+      });
+      res.json({ syncStats, integration: buildStandaloneMongoStatus(row, 'tenant', tenantId) });
+    } catch (error) {
+      res.status(500).json({ error: formatMongoError(error) });
+    }
+  });
+
+  app.delete('/api/admin/integrations/mongodb', requireAuth, requireAdmin, async (req: AuthRequest, res) => {
+    const tenantId = resolveScopedTenantIdForMongo(req);
+    if (!tenantId) return res.status(403).json({ error: 'Organization scope required or forbidden.' });
+    const { mongoDb } = await getCtx();
+    if (mongoDb) {
+      await mongoDb.collection('mongo_integrations').deleteMany({ scope: 'tenant', tenantId });
+    } else {
+      const s = getEphemeralStore();
+      s.mongoIntegrations = s.mongoIntegrations.filter((i) => !(i.scope === 'tenant' && i.tenantId === tenantId));
+    }
+    res.json({ integration: buildStandaloneMongoStatus(null, 'tenant', tenantId) });
+  });
+
+  // Safety catch-all for any unmatched API route in standalone mode so it returns JSON, never HTML
+  app.all('/api/*', (_req, res) => {
+    res.status(404).json({ error: 'API endpoint not found.' });
+  });
+}

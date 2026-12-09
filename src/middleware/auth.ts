@@ -42,6 +42,9 @@ export const requireAuth = async (
   }
 
   // 2. Fall back to Firebase ID token verification
+  if (!adminAuth) {
+    return res.status(401).json({ error: 'Unauthorized: Invalid session token' });
+  }
   try {
     const decodedToken = await adminAuth.verifyIdToken(token);
     req.user = decodedToken;

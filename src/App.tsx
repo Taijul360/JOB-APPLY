@@ -88,8 +88,16 @@ export default function App() {
     setLoadError(null);
     try {
       const res = await fetch('/api/public/portal');
-      if (!res.ok) throw new Error('Failed to load recruitment portal');
+      const contentType = res.headers.get('content-type') || '';
+      if (!contentType.includes('application/json')) {
+        throw new Error(
+          'Portal API is unreachable or returned a non-JSON response. Please check your serverless/API configuration.'
+        );
+      }
       const data = await res.json();
+      if (!res.ok) {
+        throw new Error(data?.error || 'Failed to load recruitment portal');
+      }
       setActiveTenant(data.tenant);
       setJobs(data.jobs || []);
       setIsClosed(Boolean(data.isClosed));
