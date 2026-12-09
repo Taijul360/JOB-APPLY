@@ -83,8 +83,8 @@ async function getMongoDb(): Promise<Db | null> {
     return global._standaloneMongoClient.db(getMongoDbName());
   }
   const client = new MongoClient(uri, {
-    serverSelectionTimeoutMS: 6000,
-    connectTimeoutMS: 6000,
+    serverSelectionTimeoutMS: 4500,
+    connectTimeoutMS: 4500,
   });
   await client.connect();
   global._standaloneMongoClient = client;

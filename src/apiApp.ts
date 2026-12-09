@@ -3007,4 +3007,13 @@ app.delete('/api/admin/integrations/mongodb', requireAuth, requireAdmin, async (
 
 }
 
+app.use((err: any, _req: express.Request, res: express.Response, _next: express.NextFunction) => {
+  console.error('Unhandled API error:', err);
+  if (res.headersSent) return;
+  const status = typeof err?.status === 'number' ? err.status : typeof err?.statusCode === 'number' ? err.statusCode : 500;
+  res.status(status).json({
+    error: err?.message || 'Unexpected server error.',
+  });
+});
+
 export default app;
