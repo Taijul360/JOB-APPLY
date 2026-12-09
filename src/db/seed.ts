@@ -32,20 +32,20 @@ async function insertSeedData(): Promise<void> {
     .insert(tenants)
     .values([
       {
-        slug: 'bengal-janata',
-        subdomain: 'jobs.bengaljanatabank.com.bd',
-        nameBn: 'বেঙ্গল জনতা ব্যাংক পিএলসি',
-        nameEn: 'Bengal Janata Bank PLC',
+        slug: 'ab-bank-plc',
+        subdomain: 'careers.abbl.com',
+        nameBn: 'এবি ব্যাংক পিএলসি',
+        nameEn: 'AB Bank PLC',
         taglineBn: 'আধুনিক ব্যাংকিং ও আর্থিক সেবায় দক্ষ জনবল নিয়োগ পোর্টাল',
         taglineEn: 'Official Talent Acquisition & Online Recruitment Portal',
-        logoUrl: '/src/assets/images/bank_logo_bengal_1796766578804.jpg',
-        coverImageUrl: '/src/assets/images/hero_bank_headquarters_1796766580363.jpg',
-        faviconUrl: '/src/assets/images/bank_logo_bengal_1796766578804.jpg',
-        primaryColor: '#0E9F8E',
+        logoUrl: '/assets/aistudio/AB_Bank_logo_5403eb8a.png',
+        coverImageUrl: '/assets/aistudio/AB-Bank-Photo-.-1-768x512_360655f5.jpg',
+        faviconUrl: '/assets/aistudio/AB_Bank_logo_5403eb8a.png',
+        primaryColor: '#D9232E',
         navyColor: '#0B1F3A',
         helplinePhone: '+880 9612-004500',
-        helplineEmail: 'careers@bengaljanatabank.com.bd',
-        address: 'Head Office, 45 Motijheel C/A, Dhaka-1000',
+        helplineEmail: 'careers@abbl.com',
+        address: 'The Glass House, 38 Gulshan Avenue, Dhaka-1212',
         idPrefix: 'BJ',
         feeAmount: 500,
         deadlineDays: 21,
@@ -91,14 +91,14 @@ async function insertSeedData(): Promise<void> {
           {
             id: 'gw-bank',
             method: 'Bank Transfer',
-            accountNumber: 'A/C 104-110-0089421 (Motijheel Br.)',
+            accountNumber: 'A/C 104-110-0089421 (Gulshan Br.)',
             accountType: 'BEFTN / NPSB Transfer',
             badgeColor: '#0B1F3A',
             isActive: true,
             instructionsBn:
-              'বেঙ্গল জনতা ব্যাংক মতিঝিল কর্পোরেট শাখায় ফি ট্রান্সফার করে ট্রানজেকশন রেফারেন্স নম্বর দিন।',
+              'এবি ব্যাংক পিএলসি গুলশান কর্পোরেট শাখায় ফি ট্রান্সফার করে ট্রানজেকশন রেফারেন্স নম্বর দিন।',
             instructionsEn:
-              'Transfer fee to Motijheel Corporate Branch A/C and enter the BEFTN/NPSB reference ID.',
+              'Transfer fee to AB Bank PLC Gulshan Corporate Branch A/C and enter the BEFTN/NPSB reference ID.',
           },
         ]),
         customFieldsJson: JSON.stringify({
@@ -107,6 +107,8 @@ async function insertSeedData(): Promise<void> {
           requireAddress: true,
           showExpectedSalary: false,
           requireExperience: false,
+          poweredByEnabled: true,
+          poweredByText: 'Powered by AB Bank',
         }),
       },
       {
@@ -117,7 +119,7 @@ async function insertSeedData(): Promise<void> {
         taglineBn: 'রিটেইল, ডিজিটাল এজেন্ট ব্যাংকিং ও কর্পোরেট শাখায় ক্যারিয়ার গড়ুন',
         taglineEn: 'Corporate, SME & Digital Agent Banking Talent Hub',
         logoUrl: '/src/assets/images/bank_logo_padma_1796766579317.jpg',
-        coverImageUrl: '/src/assets/images/hero_bank_headquarters_1796766580363.jpg',
+        coverImageUrl: '/assets/aistudio/AB-Bank-Photo-.-1-768x512_360655f5.jpg',
         faviconUrl: '/src/assets/images/bank_logo_padma_1796766579317.jpg',
         primaryColor: '#1D4ED8',
         navyColor: '#0B1F3A',
@@ -522,7 +524,7 @@ async function insertSeedData(): Promise<void> {
       paymentStatus: 'approved',
       paymentVerifiedAt: daysAgo(1),
       declarationAccepted: true,
-      examSeatPlan: 'IT Lab 2, Bengal Janata Head Office, Motijheel · 26 May 2026, 02:30 PM',
+      examSeatPlan: 'IT Lab 2, AB Bank Head Office, Gulshan · 26 May 2026, 02:30 PM',
       submittedAt: daysAgo(1),
       createdAt: daysAgo(1),
       updatedAt: daysAgo(1),
@@ -696,24 +698,63 @@ async function backfillExistingData(): Promise<void> {
       });
   }
 
-  // Ensure strictly one active public tenant & backfill adminPasswordHash
+  // Ensure strictly one active public tenant, migrate legacy demo brand to AB Bank PLC, & backfill adminPasswordHash
   const allTenants = await db.select().from(tenants).orderBy(tenants.id);
   const activeTenants = allTenants.filter((t) => t.isActivePublic);
   const primaryActive =
-    activeTenants.find((t) => t.slug === 'bengal-janata') ||
+    activeTenants.find((t) => t.slug === 'ab-bank-plc' || t.slug === 'bengal-janata') ||
     activeTenants[0] ||
-    allTenants.find((t) => t.slug === 'bengal-janata') ||
+    allTenants.find((t) => t.slug === 'ab-bank-plc' || t.slug === 'bengal-janata') ||
     allTenants[0];
 
   for (let i = 0; i < allTenants.length; i++) {
     const t = allTenants[i];
     const updates: Partial<typeof tenants.$inferInsert> = {};
+    const isLegacyPrimary =
+      t.slug === 'bengal-janata' ||
+      t.nameEn === 'Bengal Janata Bank PLC' ||
+      t.logoUrl.includes('bank_logo_bengal_');
+    if (isLegacyPrimary) {
+      updates.slug = 'ab-bank-plc';
+      updates.subdomain = 'careers.abbl.com';
+      updates.nameBn = 'এবি ব্যাংক পিএলসি';
+      updates.nameEn = 'AB Bank PLC';
+      updates.logoUrl = '/assets/aistudio/AB_Bank_logo_5403eb8a.png';
+      updates.coverImageUrl = '/assets/aistudio/AB-Bank-Photo-.-1-768x512_360655f5.jpg';
+      updates.faviconUrl = '/assets/aistudio/AB_Bank_logo_5403eb8a.png';
+      updates.primaryColor = '#D9232E';
+      updates.helplineEmail = 'careers@abbl.com';
+      updates.address = 'The Glass House, 38 Gulshan Avenue, Dhaka-1212';
+      if (t.paymentConfigJson.includes('বেঙ্গল জনতা')) {
+        updates.paymentConfigJson = t.paymentConfigJson.replace(/বেঙ্গল জনতা ব্যাংক/g, 'এবি ব্যাংক পিএলসি');
+      }
+    }
+    try {
+      const cf = JSON.parse(updates.customFieldsJson || t.customFieldsJson || '{}');
+      if (typeof cf.poweredByEnabled !== 'boolean' || !cf.poweredByText) {
+        const effectiveNameEn = updates.nameEn || t.nameEn;
+        const defaultBadgeText = effectiveNameEn.toLowerCase().includes('ab bank')
+          ? 'Powered by AB Bank'
+          : `Powered by ${effectiveNameEn}`;
+        updates.customFieldsJson = JSON.stringify({
+          requireFatherName: Boolean(cf.requireFatherName ?? true),
+          requireMotherName: Boolean(cf.requireMotherName ?? true),
+          requireAddress: Boolean(cf.requireAddress ?? true),
+          showExpectedSalary: Boolean(cf.showExpectedSalary ?? false),
+          requireExperience: Boolean(cf.requireExperience ?? false),
+          poweredByEnabled: cf.poweredByEnabled !== false,
+          poweredByText: cf.poweredByText || defaultBadgeText,
+        });
+      }
+    } catch {
+      // ignore parse errors
+    }
     const shouldBeActive = primaryActive ? t.id === primaryActive.id : false;
     if (t.isActivePublic !== shouldBeActive) {
       updates.isActivePublic = shouldBeActive;
     }
     if (!t.adminPasswordHash) {
-      if (t.slug === 'bengal-janata') {
+      if (t.slug === 'ab-bank-plc' || t.slug === 'bengal-janata') {
         updates.adminUsername = 'admin';
         updates.adminPasswordHash = hashPassword('admin123');
       } else {

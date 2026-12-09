@@ -110,6 +110,8 @@ export const tenantSettingsSchema = z.object({
     requireAddress: z.boolean(),
     showExpectedSalary: z.boolean(),
     requireExperience: z.boolean(),
+    poweredByEnabled: z.boolean().optional().default(true),
+    poweredByText: z.string().trim().max(80).optional().default(''),
   }),
 });
 
@@ -152,6 +154,8 @@ export const superAdminTenantSchema = z.object({
     .max(40)
     .regex(/^[a-zA-Z0-9_.-]+$/, 'Username may contain letters, numbers, _, ., -'),
   adminPassword: z.string().min(4).max(100).optional(),
+  poweredByEnabled: z.boolean().optional(),
+  poweredByText: z.string().trim().max(80).optional(),
 });
 
 export const jobPostSchema = z.object({

@@ -109,20 +109,20 @@ function buildInitialSeedData() {
   const tenants = [
     {
       id: 1,
-      slug: 'bengal-janata',
-      subdomain: 'jobs.bengaljanatabank.com.bd',
-      nameBn: 'বেঙ্গল জনতা ব্যাংক পিএলসি',
-      nameEn: 'Bengal Janata Bank PLC',
+      slug: 'ab-bank-plc',
+      subdomain: 'careers.abbl.com',
+      nameBn: 'এবি ব্যাংক পিএলসি',
+      nameEn: 'AB Bank PLC',
       taglineBn: 'আধুনিক ব্যাংকিং ও আর্থিক সেবায় দক্ষ জনবল নিয়োগ পোর্টাল',
       taglineEn: 'Official Talent Acquisition & Online Recruitment Portal',
-      logoUrl: '/src/assets/images/bank_logo_bengal_1796766578804.jpg',
-      coverImageUrl: '/src/assets/images/hero_bank_headquarters_1796766580363.jpg',
-      faviconUrl: '/src/assets/images/bank_logo_bengal_1796766578804.jpg',
-      primaryColor: '#0E9F8E',
+      logoUrl: '/assets/aistudio/AB_Bank_logo_5403eb8a.png',
+      coverImageUrl: '/assets/aistudio/AB-Bank-Photo-.-1-768x512_360655f5.jpg',
+      faviconUrl: '/assets/aistudio/AB_Bank_logo_5403eb8a.png',
+      primaryColor: '#D9232E',
       navyColor: '#0B1F3A',
       helplinePhone: '+880 9612-004500',
-      helplineEmail: 'careers@bengaljanatabank.com.bd',
-      address: 'Head Office, 45 Motijheel C/A, Dhaka-1000',
+      helplineEmail: 'careers@abbl.com',
+      address: 'The Glass House, 38 Gulshan Avenue, Dhaka-1212',
       idPrefix: 'BJ',
       feeAmount: 500,
       deadlineDays: 21,
@@ -164,6 +164,8 @@ function buildInitialSeedData() {
         requireAddress: true,
         showExpectedSalary: false,
         requireExperience: false,
+        poweredByEnabled: true,
+        poweredByText: 'Powered by AB Bank',
       }),
       createdAt: new Date().toISOString(),
     },
@@ -176,7 +178,7 @@ function buildInitialSeedData() {
       taglineBn: 'রিটেইল, ডিজিটাল ব্যাংকিং ও কর্পোরেট শাখায় ক্যারিয়ার গড়ুন',
       taglineEn: 'Corporate, SME & Digital Banking Talent Hub',
       logoUrl: '/src/assets/images/bank_logo_padma_1796766579317.jpg',
-      coverImageUrl: '/src/assets/images/hero_bank_headquarters_1796766580363.jpg',
+      coverImageUrl: '/assets/aistudio/AB-Bank-Photo-.-1-768x512_360655f5.jpg',
       faviconUrl: '/src/assets/images/bank_logo_padma_1796766579317.jpg',
       primaryColor: '#1D4ED8',
       navyColor: '#0B1F3A',
@@ -356,10 +358,40 @@ function getEphemeralStore() {
   return global._ephemeralStore;
 }
 
+let _mongoBrandChecked = false;
+
 async function ensureMongoSeeded(mongoDb: Db): Promise<void> {
   const tenantsCol = mongoDb.collection('tenants');
   const existingCount = await tenantsCol.countDocuments();
-  if (existingCount > 0) return;
+  if (existingCount > 0) {
+    if (!_mongoBrandChecked) {
+      _mongoBrandChecked = true;
+      await tenantsCol.updateMany(
+        {
+          $or: [
+            { slug: 'bengal-janata' },
+            { nameEn: 'Bengal Janata Bank PLC' },
+            { logoUrl: { $regex: 'bank_logo_bengal_' } },
+          ],
+        },
+        {
+          $set: {
+            slug: 'ab-bank-plc',
+            subdomain: 'careers.abbl.com',
+            nameBn: 'এবি ব্যাংক পিএলসি',
+            nameEn: 'AB Bank PLC',
+            logoUrl: '/assets/aistudio/AB_Bank_logo_5403eb8a.png',
+            coverImageUrl: '/assets/aistudio/AB-Bank-Photo-.-1-768x512_360655f5.jpg',
+            faviconUrl: '/assets/aistudio/AB_Bank_logo_5403eb8a.png',
+            primaryColor: '#D9232E',
+            helplineEmail: 'careers@abbl.com',
+            address: 'The Glass House, 38 Gulshan Avenue, Dhaka-1212',
+          },
+        }
+      );
+    }
+    return;
+  }
 
   const seed = buildInitialSeedData();
   await tenantsCol.insertMany(seed.tenants);
@@ -1506,13 +1538,14 @@ export function mountStandaloneRouter(app: Express) {
       return res.status(400).json({ error: 'Admin password required.' });
     }
     if (!isSafeAssetOrHttpUrl(parsed.data.logoUrl)) return res.status(400).json({ error: 'Invalid logo URL.' });
-    const coverUrl = parsed.data.coverImageUrl || '/src/assets/images/hero_bank_headquarters_1796766580363.jpg';
+    const coverUrl = parsed.data.coverImageUrl || '/assets/aistudio/AB-Bank-Photo-.-1-768x512_360655f5.jpg';
     if (!isSafeAssetOrHttpUrl(coverUrl)) return res.status(400).json({ error: 'Invalid cover image URL.' });
 
+    const { poweredByEnabled, poweredByText, ...tenantBaseData } = parsed.data;
     const newId = await nextSequence(mongoDb, 'tenants');
     const created = {
       id: newId,
-      ...parsed.data,
+      ...tenantBaseData,
       coverImageUrl: coverUrl,
       idPrefix: parsed.data.idPrefix.toUpperCase(),
       faviconUrl: parsed.data.logoUrl,
@@ -1538,6 +1571,8 @@ export function mountStandaloneRouter(app: Express) {
         requireAddress: true,
         showExpectedSalary: false,
         requireExperience: false,
+        poweredByEnabled: poweredByEnabled ?? true,
+        poweredByText: poweredByText?.trim() || `Powered by ${parsed.data.nameEn}`,
       }),
       createdAt: new Date().toISOString(),
     };
@@ -1588,8 +1623,9 @@ export function mountStandaloneRouter(app: Express) {
     if (parsed.data.coverImageUrl && !isSafeAssetOrHttpUrl(parsed.data.coverImageUrl)) {
       return res.status(400).json({ error: 'Invalid cover image URL.' });
     }
+    const { poweredByEnabled, poweredByText, ...tenantPatchData } = parsed.data;
     const patch: Record<string, any> = {
-      ...parsed.data,
+      ...tenantPatchData,
       idPrefix: parsed.data.idPrefix.toUpperCase(),
       faviconUrl: parsed.data.logoUrl,
     };
@@ -1597,6 +1633,30 @@ export function mountStandaloneRouter(app: Express) {
       patch.adminPasswordHash = hashPassword(parsed.data.adminPassword);
     }
     delete patch.adminPassword;
+
+    const existingList = await listTenants(mongoDb);
+    const existingRow = existingList.find((t) => t.id === id);
+    if (!existingRow) return res.status(404).json({ error: 'Organization not found.' });
+
+    if (typeof poweredByEnabled === 'boolean' || typeof poweredByText === 'string') {
+      let existingCf: Record<string, any> = {};
+      try {
+        existingCf = JSON.parse(existingRow.customFieldsJson || '{}');
+      } catch {
+        existingCf = {};
+      }
+      patch.customFieldsJson = JSON.stringify({
+        requireFatherName: Boolean(existingCf.requireFatherName ?? true),
+        requireMotherName: Boolean(existingCf.requireMotherName ?? true),
+        requireAddress: Boolean(existingCf.requireAddress ?? true),
+        showExpectedSalary: Boolean(existingCf.showExpectedSalary ?? false),
+        requireExperience: Boolean(existingCf.requireExperience ?? false),
+        poweredByEnabled:
+          typeof poweredByEnabled === 'boolean' ? poweredByEnabled : existingCf.poweredByEnabled !== false,
+        poweredByText:
+          typeof poweredByText === 'string' ? poweredByText.trim() : existingCf.poweredByText || '',
+      });
+    }
 
     if (mongoDb) {
       if (parsed.data.isActivePublic) {

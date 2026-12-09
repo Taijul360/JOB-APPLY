@@ -17,6 +17,8 @@ export interface CustomFieldConfig {
   requireAddress: boolean;
   showExpectedSalary: boolean;
   requireExperience: boolean;
+  poweredByEnabled?: boolean;
+  poweredByText?: string;
 }
 
 export interface Tenant {

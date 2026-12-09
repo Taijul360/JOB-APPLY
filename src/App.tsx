@@ -179,11 +179,45 @@ export default function App() {
 
   useEffect(() => {
     if (activeTenant) {
-      document.title = `${lang === 'bn' ? activeTenant.nameBn : activeTenant.nameEn} — Recruitment`;
+      const bankTitle = lang === 'bn' ? activeTenant.nameBn : activeTenant.nameEn;
+      document.title = `AB Bank Job Apply — ${bankTitle}`;
+      const iconUrl = activeTenant.faviconUrl || activeTenant.logoUrl;
+      if (iconUrl) {
+        let link = document.querySelector("link[rel='icon']") as HTMLLinkElement | null;
+        if (!link) {
+          link = document.createElement('link');
+          link.rel = 'icon';
+          document.head.appendChild(link);
+        }
+        link.href = iconUrl;
+      }
+    } else {
+      document.title = 'AB Bank Job Apply';
     }
   }, [activeTenant, lang]);
 
-  const currentSlug = activeTenant?.slug || 'bengal-janata';
+  const currentSlug = activeTenant?.slug || 'ab-bank-plc';
+
+  const trustBadgeConfig = React.useMemo(() => {
+    if (!activeTenant) {
+      return { enabled: true, text: 'Powered by AB Bank' };
+    }
+    let cf: Record<string, any> = {};
+    try {
+      cf = JSON.parse(activeTenant.customFieldsJson || '{}');
+    } catch {
+      cf = {};
+    }
+    const enabled = cf.poweredByEnabled !== false;
+    const defaultText = activeTenant.nameEn.toLowerCase().includes('ab bank')
+      ? 'Powered by AB Bank'
+      : `Powered by ${activeTenant.nameEn}`;
+    const text =
+      typeof cf.poweredByText === 'string' && cf.poweredByText.trim()
+        ? cf.poweredByText.trim()
+        : defaultText;
+    return { enabled, text };
+  }, [activeTenant]);
 
   const clearHashAndGoHome = () => {
     if (window.location.hash) {
@@ -211,20 +245,27 @@ export default function App() {
       {/* 3-Zone Top Bar Contract — Strictly Public Navigation (Zero Admin Links) */}
       <header className="no-print sticky top-0 z-40 border-b border-[var(--border-hairline)] bg-[var(--surface-card)]/95 backdrop-blur-xs">
         <div className="mx-auto flex max-w-[1360px] items-center justify-between gap-8 px-4 py-3 sm:px-6">
-          {/* Zone 1: Single-line Brand Wordmark */}
+          {/* Zone 1: Single-line Brand Logo & Wordmark */}
           <a
             href="/"
             onClick={(e) => {
               e.preventDefault();
               clearHashAndGoHome();
             }}
-            className="font-display text-lg font-bold tracking-tight text-[var(--text-primary)] whitespace-nowrap shrink-0"
+            className="flex items-center gap-2.5 font-display text-lg font-bold tracking-tight text-[var(--text-primary)] whitespace-nowrap shrink-0"
           >
-            {activeTenant
-              ? lang === 'bn'
-                ? activeTenant.nameBn
-                : activeTenant.nameEn
-              : 'Careers Portal'}
+            <img
+              src={activeTenant?.logoUrl || '/assets/aistudio/AB_Bank_logo_5403eb8a.png'}
+              alt={activeTenant ? (lang === 'bn' ? activeTenant.nameBn : activeTenant.nameEn) : 'AB Bank PLC'}
+              className="h-8 w-8 rounded-lg border border-[var(--border-hairline)] bg-white object-contain p-0.5"
+            />
+            <span>
+              {activeTenant
+                ? lang === 'bn'
+                  ? activeTenant.nameBn
+                  : activeTenant.nameEn
+                : 'AB Bank Job Apply'}
+            </span>
           </a>
 
           {/* Zone 2: Concise single-line public navigation links (Home first, then Circular) */}
@@ -502,7 +543,7 @@ export default function App() {
       )}
 
       {/* Clean Public Footer (Zero Admin Links) */}
-      <footer className="no-print border-t border-[var(--border-hairline)] bg-[var(--surface-card)] py-6 text-center text-xs text-[var(--text-muted)]">
+      <footer className="no-print border-t border-[var(--border-hairline)] bg-[var(--surface-card)] pt-6 pb-20 sm:pb-16 text-center text-xs text-[var(--text-muted)]">
         <div className="mx-auto flex max-w-[1200px] flex-wrap items-center justify-between gap-3 px-4 sm:px-6">
           <span>
             {activeTenant
@@ -520,6 +561,25 @@ export default function App() {
           </div>
         </div>
       </footer>
+
+      {/* Responsive Fixed Bottom-Right Organization Trust Badge (covers host attribution badge) */}
+      {trustBadgeConfig.enabled && (
+        <button
+          type="button"
+          onClick={() => window.scrollTo({ top: 0, behavior: 'smooth' })}
+          title={trustBadgeConfig.text}
+          className="no-print fixed bottom-2.5 right-2.5 sm:bottom-3.5 sm:right-3.5 z-[2147483647] inline-flex min-h-[46px] sm:min-h-[48px] min-w-[225px] sm:min-w-[248px] max-w-[calc(100vw-20px)] items-center justify-center gap-2.5 rounded-full border border-white/25 bg-[var(--brand-navy,#0B1F3A)] px-5 py-2.5 text-white shadow-[0_10px_28px_rgba(11,31,58,0.42)] transition-transform duration-150 hover:scale-[1.02] focus:outline-none"
+        >
+          <img
+            src={activeTenant?.logoUrl || '/assets/aistudio/AB_Bank_logo_5403eb8a.png'}
+            alt=""
+            className="h-6 w-6 shrink-0 rounded-full bg-white object-contain p-0.5"
+          />
+          <span className="truncate whitespace-nowrap text-xs sm:text-sm font-bold tracking-tight">
+            {trustBadgeConfig.text}
+          </span>
+        </button>
+      )}
     </div>
   );
 }

@@ -1541,7 +1541,7 @@ app.post(
         return res.status(400).json({ error: 'Invalid logo URL or image format.' });
       }
       const coverUrl =
-        parsed.data.coverImageUrl || '/src/assets/images/hero_bank_headquarters_1796766580363.jpg';
+        parsed.data.coverImageUrl || '/assets/aistudio/AB-Bank-Photo-.-1-768x512_360655f5.jpg';
       if (!isSafeAssetOrHttpUrl(coverUrl)) {
         return res.status(400).json({ error: 'Invalid cover image format.' });
       }
@@ -1611,6 +1611,8 @@ app.post(
               requireAddress: true,
               showExpectedSalary: false,
               requireExperience: false,
+              poweredByEnabled: parsed.data.poweredByEnabled ?? true,
+              poweredByText: parsed.data.poweredByText?.trim() || `Powered by ${parsed.data.nameEn}`,
             }),
           })
           .returning();
@@ -1712,6 +1714,34 @@ app.patch(
         }
         if (parsed.data.adminPassword && parsed.data.adminPassword.length >= 4) {
           updateFields.adminPasswordHash = hashPassword(parsed.data.adminPassword);
+        }
+
+        if (
+          typeof parsed.data.poweredByEnabled === 'boolean' ||
+          typeof parsed.data.poweredByText === 'string'
+        ) {
+          const [existingTenant] = await tx.select().from(tenants).where(eq(tenants.id, id));
+          let existingCf: Record<string, any> = {};
+          try {
+            existingCf = JSON.parse(existingTenant?.customFieldsJson || '{}');
+          } catch {
+            existingCf = {};
+          }
+          updateFields.customFieldsJson = JSON.stringify({
+            requireFatherName: Boolean(existingCf.requireFatherName ?? true),
+            requireMotherName: Boolean(existingCf.requireMotherName ?? true),
+            requireAddress: Boolean(existingCf.requireAddress ?? true),
+            showExpectedSalary: Boolean(existingCf.showExpectedSalary ?? false),
+            requireExperience: Boolean(existingCf.requireExperience ?? false),
+            poweredByEnabled:
+              typeof parsed.data.poweredByEnabled === 'boolean'
+                ? parsed.data.poweredByEnabled
+                : existingCf.poweredByEnabled !== false,
+            poweredByText:
+              typeof parsed.data.poweredByText === 'string'
+                ? parsed.data.poweredByText.trim()
+                : existingCf.poweredByText || '',
+          });
         }
 
         const [row] = await tx

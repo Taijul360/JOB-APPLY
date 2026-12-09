@@ -118,6 +118,8 @@ interface OrgFormState {
   subscriptionExpiry: string;
   adminUsername: string;
   adminPassword: string;
+  poweredByEnabled: boolean;
+  poweredByText: string;
 }
 
 const DEFAULT_FORM: OrgFormState = {
@@ -127,9 +129,9 @@ const DEFAULT_FORM: OrgFormState = {
   nameEn: '',
   taglineBn: 'অফিশিয়াল অনলাইন নিয়োগ পোর্টাল',
   taglineEn: 'Official Online Recruitment Portal',
-  logoUrl: '/src/assets/images/bank_logo_bengal_1796766578804.jpg',
-  coverImageUrl: '/src/assets/images/hero_bank_headquarters_1796766580363.jpg',
-  primaryColor: '#0E9F8E',
+  logoUrl: '/assets/aistudio/AB_Bank_logo_5403eb8a.png',
+  coverImageUrl: '/assets/aistudio/AB-Bank-Photo-.-1-768x512_360655f5.jpg',
+  primaryColor: '#D9232E',
   navyColor: '#0B1F3A',
   helplinePhone: '+880 9612-004500',
   helplineEmail: 'careers@organization.com.bd',
@@ -144,6 +146,8 @@ const DEFAULT_FORM: OrgFormState = {
   subscriptionExpiry: '2027-12-31',
   adminUsername: '',
   adminPassword: '',
+  poweredByEnabled: true,
+  poweredByText: '',
 };
 
 function addDaysToIso(baseDate: string, days: number): string {
@@ -310,6 +314,15 @@ export const SuperAdminConsole: React.FC<SuperAdminConsoleProps> = ({
   };
 
   const openEditModal = (org: Tenant) => {
+    let parsedCf: Record<string, any> = {};
+    try {
+      parsedCf = JSON.parse(org.customFieldsJson || '{}');
+    } catch {
+      parsedCf = {};
+    }
+    const defaultPoweredText = org.nameEn.toLowerCase().includes('ab bank')
+      ? 'Powered by AB Bank'
+      : `Powered by ${org.nameEn}`;
     setForm({
       id: org.id,
       slug: org.slug,
@@ -335,6 +348,11 @@ export const SuperAdminConsole: React.FC<SuperAdminConsoleProps> = ({
       subscriptionExpiry: org.subscriptionExpiry,
       adminUsername: org.adminUsername || 'admin',
       adminPassword: '',
+      poweredByEnabled: parsedCf.poweredByEnabled !== false,
+      poweredByText:
+        typeof parsedCf.poweredByText === 'string' && parsedCf.poweredByText.trim()
+          ? parsedCf.poweredByText
+          : defaultPoweredText,
     });
     setModalOpen(true);
   };
@@ -1781,6 +1799,31 @@ export const SuperAdminConsole: React.FC<SuperAdminConsoleProps> = ({
                   />
                   <span>Set immediately as Active Public Portal on homepage (/)</span>
                 </label>
+
+                <div className="grid grid-cols-1 gap-3 rounded-xl border border-[var(--border-hairline)] bg-[var(--surface-subtle)] p-3 sm:grid-cols-2">
+                  <label className="flex min-h-[40px] cursor-pointer items-center gap-2.5 text-xs font-semibold">
+                    <input
+                      type="checkbox"
+                      checked={form.poweredByEnabled}
+                      onChange={(e) => setForm({ ...form, poweredByEnabled: e.target.checked })}
+                      className="h-4 w-4 accent-[var(--brand-primary)]"
+                    />
+                    <span>Show Sticky Trust Badge (Bottom-Right)</span>
+                  </label>
+                  <div>
+                    <label className="mb-1 block text-[11px] font-semibold text-[var(--text-muted)]">
+                      Sticky Trust Badge Label (e.g. Powered by AB Bank)
+                    </label>
+                    <input
+                      type="text"
+                      maxLength={80}
+                      value={form.poweredByText}
+                      onChange={(e) => setForm({ ...form, poweredByText: e.target.value })}
+                      placeholder={form.nameEn ? `Powered by ${form.nameEn}` : 'Powered by AB Bank'}
+                      className="min-h-[38px] w-full rounded-lg border border-[var(--border-hairline)] bg-[var(--surface-card)] px-3 text-xs font-semibold"
+                    />
+                  </div>
+                </div>
               </div>
 
               <div className="flex justify-end gap-2 border-t border-[var(--border-hairline)] pt-4">

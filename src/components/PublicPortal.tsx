@@ -35,7 +35,7 @@ interface PublicPortalProps {
   onSecretLogoTrigger: () => void;
 }
 
-const DEFAULT_COVER = '/src/assets/images/hero_bank_headquarters_1796766580363.jpg';
+const DEFAULT_COVER = '/assets/aistudio/AB-Bank-Photo-.-1-768x512_360655f5.jpg';
 
 export const PublicPortal: React.FC<PublicPortalProps> = ({
   lang,
@@ -248,6 +248,7 @@ export const PublicPortal: React.FC<PublicPortalProps> = ({
                   <div className="flex items-center gap-4">
                     {!logoImgError ? (
                       <img
+                        key={tenant.logoUrl}
                         src={tenant.logoUrl}
                         alt={lang === 'bn' ? tenant.nameBn : tenant.nameEn}
                         referrerPolicy="no-referrer"
@@ -371,14 +372,15 @@ export const PublicPortal: React.FC<PublicPortalProps> = ({
                 </div>
               </div>
 
-              <div className="relative min-h-[240px] bg-[var(--brand-navy)] lg:col-span-5">
+              <div className="relative min-h-[260px] bg-[var(--brand-navy)] lg:col-span-5">
                 {!heroImgError ? (
                   <img
+                    key={tenant.coverImageUrl || DEFAULT_COVER}
                     src={tenant.coverImageUrl || DEFAULT_COVER}
                     alt={lang === 'bn' ? tenant.nameBn : tenant.nameEn}
                     referrerPolicy="no-referrer"
                     onError={() => setHeroImgError(true)}
-                    className="h-full w-full object-cover"
+                    className="h-full w-full object-cover object-bottom"
                   />
                 ) : (
                   <div className="flex h-full w-full items-center justify-center bg-[var(--brand-navy)] p-8 text-white">
@@ -388,9 +390,9 @@ export const PublicPortal: React.FC<PublicPortalProps> = ({
                     </div>
                   </div>
                 )}
-                <div className="pointer-events-none absolute inset-0 bg-gradient-to-t from-[#0B1F3A]/85 via-[#0B1F3A]/20 to-transparent" />
-                <div className="absolute bottom-5 left-5 right-5 text-white">
-                  <p className="text-xs opacity-90">
+                <div className="pointer-events-none absolute inset-0 bg-gradient-to-t from-[#0B1F3A]/65 via-transparent to-transparent" />
+                <div className="absolute bottom-4 left-5 right-5 text-white">
+                  <p className="text-xs font-medium drop-shadow-xs opacity-95">
                     {lang === 'bn' ? tenant.contactWindowBn : tenant.contactWindowEn}
                   </p>
                 </div>
@@ -789,7 +791,7 @@ export const PublicPortal: React.FC<PublicPortalProps> = ({
                     onChange={(e) => setCircularText(e.target.value)}
                     placeholder={
                       lang === 'bn'
-                        ? 'যেমন: বেঙ্গল জনতা ব্যাংক — ম্যানেজমেন্ট ট্রেইনি অফিসার, স্নাতক CGPA 3.00, বয়স সর্বোচ্চ ৩০ বছর, ফি ৫০০ টাকা...'
+                        ? 'যেমন: এবি ব্যাংক পিএলসি — ম্যানেজমেন্ট ট্রেইনি অফিসার, স্নাতক CGPA 3.00, বয়স সর্বোচ্চ ৩০ বছর, ফি ৫০০ টাকা...'
                         : 'Paste circular details here...'
                     }
                     className="w-full rounded-[10px] border border-[var(--border-hairline)] bg-[var(--surface-card)] p-3 text-sm focus:border-[var(--brand-primary)] focus:outline-none"

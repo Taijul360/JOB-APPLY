@@ -219,6 +219,10 @@ export const AdminConsole: React.FC<AdminConsoleProps> = ({
       requireAddress: true,
       showExpectedSalary: false,
       requireExperience: false,
+      poweredByEnabled: true,
+      poweredByText: currentTenant.nameEn.toLowerCase().includes('ab bank')
+        ? 'Powered by AB Bank'
+        : `Powered by ${currentTenant.nameEn}`,
     };
     try {
       paymentConfig = (JSON.parse(currentTenant.paymentConfigJson) as PaymentChannel[]).map(
@@ -237,7 +241,21 @@ export const AdminConsole: React.FC<AdminConsoleProps> = ({
       paymentConfig = [];
     }
     try {
-      customFields = JSON.parse(currentTenant.customFieldsJson);
+      const parsedCf = JSON.parse(currentTenant.customFieldsJson);
+      customFields = {
+        requireFatherName: Boolean(parsedCf.requireFatherName ?? true),
+        requireMotherName: Boolean(parsedCf.requireMotherName ?? true),
+        requireAddress: Boolean(parsedCf.requireAddress ?? true),
+        showExpectedSalary: Boolean(parsedCf.showExpectedSalary ?? false),
+        requireExperience: Boolean(parsedCf.requireExperience ?? false),
+        poweredByEnabled: parsedCf.poweredByEnabled !== false,
+        poweredByText:
+          typeof parsedCf.poweredByText === 'string' && parsedCf.poweredByText.trim()
+            ? parsedCf.poweredByText
+            : currentTenant.nameEn.toLowerCase().includes('ab bank')
+            ? 'Powered by AB Bank'
+            : `Powered by ${currentTenant.nameEn}`,
+      };
     } catch {
       // keep default
     }
@@ -250,7 +268,7 @@ export const AdminConsole: React.FC<AdminConsoleProps> = ({
       logoUrl: currentTenant.logoUrl,
       coverImageUrl:
         currentTenant.coverImageUrl ||
-        '/src/assets/images/hero_bank_headquarters_1796766580363.jpg',
+        '/assets/aistudio/AB-Bank-Photo-.-1-768x512_360655f5.jpg',
       primaryColor: currentTenant.primaryColor,
       navyColor: currentTenant.navyColor,
       helplinePhone: currentTenant.helplinePhone || '+880 9612-004500',
@@ -1819,6 +1837,77 @@ export const AdminConsole: React.FC<AdminConsoleProps> = ({
                       <span>{item.label}</span>
                     </label>
                   ))}
+                </div>
+              </div>
+
+              {/* White-label Floating Sticky Footer Trust Badge */}
+              <div className="space-y-3 border-t border-[var(--border-hairline)] pt-4">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <h3 className="text-sm font-bold text-[var(--text-primary)]">
+                      {lang === 'bn'
+                        ? 'ফ্লোটিং স্টিকি ট্রাস্ট ব্যাজ (Bottom-Right Sticky Badge)'
+                        : 'Floating Sticky Trust Badge (Bottom-Right Attribution Pill)'}
+                    </h3>
+                    <p className="text-xs text-[var(--text-muted)]">
+                      {lang === 'bn'
+                        ? 'ওয়েবসাইটের নিচে ডানদিকে থাকা স্টিকি ব্যাজের লেখা ও দৃশ্যমানতা এখান থেকে পরিবর্তন করুন।'
+                        : 'Customize or toggle the fixed bottom-right trust badge shown above the footer.'}
+                    </p>
+                  </div>
+                  <div className="inline-flex min-h-[36px] items-center gap-2 rounded-full bg-[var(--brand-navy,#0B1F3A)] px-4 py-1.5 text-xs font-bold text-white shadow-sm">
+                    <img
+                      src={settingsForm.logoUrl || '/assets/aistudio/AB_Bank_logo_5403eb8a.png'}
+                      alt=""
+                      className="h-4 w-4 rounded-full bg-white object-contain p-0.5"
+                    />
+                    <span>
+                      {settingsForm.customFields.poweredByText?.trim() ||
+                        `Powered by ${settingsForm.nameEn || 'AB Bank'}`}
+                    </span>
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                  <label className="flex min-h-[42px] cursor-pointer items-center gap-2.5 rounded-lg border border-[var(--border-hairline)] px-3 text-xs font-medium">
+                    <input
+                      type="checkbox"
+                      checked={settingsForm.customFields.poweredByEnabled !== false}
+                      onChange={(e) =>
+                        setSettingsForm({
+                          ...settingsForm,
+                          customFields: {
+                            ...settingsForm.customFields,
+                            poweredByEnabled: e.target.checked,
+                          },
+                        })
+                      }
+                      className="h-4 w-4 accent-[var(--brand-primary)]"
+                    />
+                    <span>
+                      {lang === 'bn'
+                        ? 'ওয়েবসাইটে স্টিকি ব্যাজ চালু রাখুন'
+                        : 'Show floating sticky trust badge'}
+                    </span>
+                  </label>
+                  <div>
+                    <input
+                      type="text"
+                      maxLength={80}
+                      value={settingsForm.customFields.poweredByText ?? ''}
+                      onChange={(e) =>
+                        setSettingsForm({
+                          ...settingsForm,
+                          customFields: {
+                            ...settingsForm.customFields,
+                            poweredByText: e.target.value,
+                          },
+                        })
+                      }
+                      placeholder="Powered by AB Bank"
+                      className="min-h-[42px] w-full rounded-lg border border-[var(--border-hairline)] px-3 text-xs font-semibold"
+                    />
+                  </div>
                 </div>
               </div>
 
