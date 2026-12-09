@@ -1,13 +1,12 @@
 import type { NextFunction, Request, Response } from 'express';
-import type { DecodedIdToken } from 'firebase-admin/auth';
 import { count, eq } from 'drizzle-orm';
 import { type SessionPayload, verifySessionToken } from '../lib/crypto.ts';
-import { adminAuth } from '../lib/firebase-admin.ts';
+import { type FirebaseDecodedUser, verifyFirebaseIdToken } from '../lib/firebase-admin.ts';
 import { db } from '../db/index.ts';
 import { users } from '../db/schema.ts';
 
 export interface AuthRequest extends Request {
-  user?: DecodedIdToken;
+  user?: FirebaseDecodedUser;
   sessionUser?: SessionPayload;
   adminUser?: {
     id: number;
@@ -41,12 +40,12 @@ export const requireAuth = async (
     return next();
   }
 
-  // 2. Fall back to Firebase ID token verification
-  if (!adminAuth) {
-    return res.status(401).json({ error: 'Unauthorized: Invalid session token' });
-  }
+  // 2. Fall back to lazy Firebase ID token verification
   try {
-    const decodedToken = await adminAuth.verifyIdToken(token);
+    const decodedToken = await verifyFirebaseIdToken(token);
+    if (!decodedToken) {
+      return res.status(401).json({ error: 'Unauthorized: Invalid session token' });
+    }
     req.user = decodedToken;
     next();
   } catch (error) {

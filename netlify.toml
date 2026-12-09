@@ -8,7 +8,7 @@
 
 [functions]
   node_bundler = "esbuild"
-  external_node_modules = ["pg", "mongodb", "firebase-admin"]
+  external_node_modules = ["mongodb"]
 
 [[redirects]]
   from = "/api/*"

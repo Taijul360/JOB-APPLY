@@ -1,7 +1,11 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { initializeApp, getApps } from 'firebase-admin/app';
-import { type Auth, getAuth } from 'firebase-admin/auth';
+
+export interface FirebaseDecodedUser {
+  uid: string;
+  email?: string;
+  name?: string;
+}
 
 function resolveProjectId(): string | null {
   if (process.env.FIREBASE_PROJECT_ID) {
@@ -19,21 +23,22 @@ function resolveProjectId(): string | null {
   return null;
 }
 
-let cachedAuth: Auth | null = null;
-
-export function getAdminAuth(): Auth | null {
-  if (cachedAuth) return cachedAuth;
+export async function verifyFirebaseIdToken(token: string): Promise<FirebaseDecodedUser | null> {
+  const projectId = resolveProjectId();
+  if (!projectId) return null;
   try {
-    const projectId = resolveProjectId();
-    if (!projectId) return null;
+    const { initializeApp, getApps } = await import('firebase-admin/app');
+    const { getAuth } = await import('firebase-admin/auth');
     if (!getApps().length) {
       initializeApp({ projectId });
     }
-    cachedAuth = getAuth();
-    return cachedAuth;
+    const decoded = await getAuth().verifyIdToken(token);
+    return {
+      uid: decoded.uid,
+      email: decoded.email,
+      name: decoded.name,
+    };
   } catch {
     return null;
   }
 }
-
-export const adminAuth = getAdminAuth();
