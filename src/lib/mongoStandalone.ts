@@ -11,12 +11,14 @@ import {
   hashPassword,
   isSafeAssetOrHttpUrl,
   sanitizeCsvCell,
+  tryDecryptDocumentPayload,
   verifyCaptchaChallenge,
   verifyPassword,
 } from './crypto.ts';
 import {
   formatMongoError,
   maskMongoUri,
+  sanitizeMongoUriInput,
   testMongoConnection,
   validateMongoUri,
 } from './mongoUtils.ts';
@@ -66,10 +68,17 @@ export function getEnvMongoUri(): string {
     process.env.MONGODB_URI,
     process.env.MONGO_URI,
     process.env.MONGODB_CONNECTION_STRING,
-    process.env.NETLIFY_DATABASE_URL?.startsWith('mongodb') ? process.env.NETLIFY_DATABASE_URL : '',
-    process.env.DATABASE_URL?.startsWith('mongodb') ? process.env.DATABASE_URL : '',
+    process.env.NETLIFY_DATABASE_URL,
+    process.env.DATABASE_URL,
   ];
-  return (candidates.find((v) => typeof v === 'string' && v.trim().length > 0) || '').trim();
+  for (const raw of candidates) {
+    if (typeof raw !== 'string' || !raw.trim()) continue;
+    const cleaned = sanitizeMongoUriInput(raw);
+    if (/^mongodb(\+srv)?:\/\//i.test(cleaned)) {
+      return cleaned;
+    }
+  }
+  return '';
 }
 
 function getMongoDbName(): string {
@@ -1695,7 +1704,8 @@ export function mountStandaloneRouter(app: Express) {
     const parsed = mongoConfigSchema.safeParse(req.body);
     if (!parsed.success) return res.status(400).json({ error: parsed.error.issues[0]?.message });
     const row = await getStandaloneIntegrationRow(mongoDb, 'platform', null);
-    const uri = parsed.data.uri?.trim() || (row?.encryptedUri ? decryptDocumentPayload(row.encryptedUri) : '') || getEnvMongoUri();
+    const supplied = parsed.data.uri ? sanitizeMongoUriInput(parsed.data.uri) : '';
+    const uri = supplied || tryDecryptDocumentPayload(row?.encryptedUri) || getEnvMongoUri();
     if (!uri) return res.status(400).json({ error: 'Enter your MongoDB Atlas URI first.' });
     const result = await testMongoConnection(uri, parsed.data.databaseName);
     if (!result.ok) return res.status(400).json({ ok: false, error: result.error });
@@ -1708,8 +1718,12 @@ export function mountStandaloneRouter(app: Express) {
       const parsed = mongoConfigSchema.safeParse(req.body);
       if (!parsed.success) return res.status(400).json({ error: parsed.error.issues[0]?.message });
       const row = await getStandaloneIntegrationRow(mongoDb, 'platform', null);
-      const uri = parsed.data.uri?.trim() || (row?.encryptedUri ? decryptDocumentPayload(row.encryptedUri) : '') || getEnvMongoUri();
-      if (!uri) return res.status(400).json({ error: 'MongoDB Atlas connection URI is required.' });
+      const supplied = parsed.data.uri ? sanitizeMongoUriInput(parsed.data.uri) : '';
+      const rawUri = supplied || tryDecryptDocumentPayload(row?.encryptedUri) || getEnvMongoUri();
+      if (!rawUri) return res.status(400).json({ error: 'MongoDB Atlas connection URI is required.' });
+      const uriCheck = validateMongoUri(rawUri);
+      if (!uriCheck.ok) return res.status(400).json({ error: uriCheck.error });
+      const uri = uriCheck.uri;
       const ping = await testMongoConnection(uri, parsed.data.databaseName);
       if (!ping.ok) return res.status(400).json({ error: ping.error });
 
@@ -1757,7 +1771,7 @@ export function mountStandaloneRouter(app: Express) {
     try {
       const { mongoDb } = await getCtx();
       const row = await getStandaloneIntegrationRow(mongoDb, 'platform', null);
-      const uri = (row?.encryptedUri ? decryptDocumentPayload(row.encryptedUri) : '') || getEnvMongoUri();
+      const uri = tryDecryptDocumentPayload(row?.encryptedUri) || getEnvMongoUri();
       if (!uri) return res.status(400).json({ error: 'MongoDB is not connected yet. Configure URI first.' });
       const syncStats = await runStandaloneSyncToMongo({
         sourceMongoDb: mongoDb,
@@ -1766,7 +1780,30 @@ export function mountStandaloneRouter(app: Express) {
         collectionPrefix: row?.collectionPrefix || '',
         tenantId: null,
       });
-      res.json({ syncStats, integration: buildStandaloneMongoStatus(row, 'platform', null) });
+      const now = new Date().toISOString();
+      let updatedRow = row;
+      if (row) {
+        updatedRow = {
+          ...row,
+          status: 'connected',
+          lastError: null,
+          lastSyncedAt: now,
+          lastSyncSummary: JSON.stringify(syncStats),
+          updatedAt: now,
+        };
+        if (mongoDb) {
+          await mongoDb.collection('mongo_integrations').updateOne(
+            { scope: 'platform', tenantId: null },
+            { $set: { status: 'connected', lastError: null, lastSyncedAt: now, lastSyncSummary: JSON.stringify(syncStats), updatedAt: now } }
+          );
+        } else {
+          const s = getEphemeralStore();
+          s.mongoIntegrations = s.mongoIntegrations.map((i) =>
+            i.scope === 'platform' && i.tenantId === null ? updatedRow : i
+          );
+        }
+      }
+      res.json({ syncStats, integration: buildStandaloneMongoStatus(updatedRow, 'platform', null) });
     } catch (error) {
       res.status(500).json({ error: formatMongoError(error) });
     }
@@ -2198,7 +2235,8 @@ export function mountStandaloneRouter(app: Express) {
     const parsed = mongoConfigSchema.safeParse(req.body);
     if (!parsed.success) return res.status(400).json({ error: parsed.error.issues[0]?.message });
     const row = await getStandaloneIntegrationRow(mongoDb, 'tenant', tenantId);
-    const uri = parsed.data.uri?.trim() || (row?.encryptedUri ? decryptDocumentPayload(row.encryptedUri) : '') || getEnvMongoUri();
+    const supplied = parsed.data.uri ? sanitizeMongoUriInput(parsed.data.uri) : '';
+    const uri = supplied || tryDecryptDocumentPayload(row?.encryptedUri) || getEnvMongoUri();
     if (!uri) return res.status(400).json({ error: 'Enter your MongoDB Atlas URI first.' });
     const result = await testMongoConnection(uri, parsed.data.databaseName);
     if (!result.ok) return res.status(400).json({ ok: false, error: result.error });
@@ -2213,8 +2251,12 @@ export function mountStandaloneRouter(app: Express) {
       const parsed = mongoConfigSchema.safeParse(req.body);
       if (!parsed.success) return res.status(400).json({ error: parsed.error.issues[0]?.message });
       const row = await getStandaloneIntegrationRow(mongoDb, 'tenant', tenantId);
-      const uri = parsed.data.uri?.trim() || (row?.encryptedUri ? decryptDocumentPayload(row.encryptedUri) : '') || getEnvMongoUri();
-      if (!uri) return res.status(400).json({ error: 'MongoDB Atlas connection URI is required.' });
+      const supplied = parsed.data.uri ? sanitizeMongoUriInput(parsed.data.uri) : '';
+      const rawUri = supplied || tryDecryptDocumentPayload(row?.encryptedUri) || getEnvMongoUri();
+      if (!rawUri) return res.status(400).json({ error: 'MongoDB Atlas connection URI is required.' });
+      const uriCheck = validateMongoUri(rawUri);
+      if (!uriCheck.ok) return res.status(400).json({ error: uriCheck.error });
+      const uri = uriCheck.uri;
       const ping = await testMongoConnection(uri, parsed.data.databaseName);
       if (!ping.ok) return res.status(400).json({ error: ping.error });
 
@@ -2264,7 +2306,7 @@ export function mountStandaloneRouter(app: Express) {
       if (!tenantId) return res.status(403).json({ error: 'Organization scope required or forbidden.' });
       const { mongoDb } = await getCtx();
       const row = await getStandaloneIntegrationRow(mongoDb, 'tenant', tenantId);
-      const uri = (row?.encryptedUri ? decryptDocumentPayload(row.encryptedUri) : '') || getEnvMongoUri();
+      const uri = tryDecryptDocumentPayload(row?.encryptedUri) || getEnvMongoUri();
       if (!uri) return res.status(400).json({ error: 'Organization MongoDB is not configured yet.' });
       const syncStats = await runStandaloneSyncToMongo({
         sourceMongoDb: mongoDb,
@@ -2273,7 +2315,30 @@ export function mountStandaloneRouter(app: Express) {
         collectionPrefix: row?.collectionPrefix || `org_${tenantId}_`,
         tenantId,
       });
-      res.json({ syncStats, integration: buildStandaloneMongoStatus(row, 'tenant', tenantId) });
+      const now = new Date().toISOString();
+      let updatedRow = row;
+      if (row) {
+        updatedRow = {
+          ...row,
+          status: 'connected',
+          lastError: null,
+          lastSyncedAt: now,
+          lastSyncSummary: JSON.stringify(syncStats),
+          updatedAt: now,
+        };
+        if (mongoDb) {
+          await mongoDb.collection('mongo_integrations').updateOne(
+            { scope: 'tenant', tenantId },
+            { $set: { status: 'connected', lastError: null, lastSyncedAt: now, lastSyncSummary: JSON.stringify(syncStats), updatedAt: now } }
+          );
+        } else {
+          const s = getEphemeralStore();
+          s.mongoIntegrations = s.mongoIntegrations.map((i) =>
+            i.scope === 'tenant' && i.tenantId === tenantId ? updatedRow : i
+          );
+        }
+      }
+      res.json({ syncStats, integration: buildStandaloneMongoStatus(updatedRow, 'tenant', tenantId) });
     } catch (error) {
       res.status(500).json({ error: formatMongoError(error) });
     }

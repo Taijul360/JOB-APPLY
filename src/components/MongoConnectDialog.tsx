@@ -23,6 +23,31 @@ interface MongoConnectDialogProps {
   tenantId?: number;
   organizationName?: string;
   onStatusChanged?: (status: MongoIntegrationStatus) => void;
+  onSessionExpired?: () => void;
+}
+
+function cleanMongoUriInput(raw: string): string {
+  let cleaned = String(raw || '').trim();
+  cleaned = cleaned.replace(
+    /^(?:export\s+)?(?:MONGODB_URI|MONGO_URI|MONGODB_CONNECTION_STRING|DATABASE_URL)\s*=\s*/i,
+    ''
+  );
+  cleaned = cleaned.trim();
+  if (
+    (cleaned.startsWith('"') && cleaned.endsWith('"')) ||
+    (cleaned.startsWith("'") && cleaned.endsWith("'"))
+  ) {
+    cleaned = cleaned.slice(1, -1).trim();
+  }
+  return cleaned;
+}
+
+async function readJsonSafe(res: Response): Promise<any> {
+  try {
+    return await res.json();
+  } catch {
+    return {};
+  }
 }
 
 export const MongoConnectDialog: React.FC<MongoConnectDialogProps> = ({
@@ -34,6 +59,7 @@ export const MongoConnectDialog: React.FC<MongoConnectDialogProps> = ({
   tenantId,
   organizationName,
   onStatusChanged,
+  onSessionExpired,
 }) => {
   const isBn = lang === 'bn';
   const baseEndpoint =
@@ -55,12 +81,24 @@ export const MongoConnectDialog: React.FC<MongoConnectDialogProps> = ({
   const [syncOnSave, setSyncOnSave] = useState(true);
   const [confirmDisconnect, setConfirmDisconnect] = useState(false);
   const [showGuide, setShowGuide] = useState(true);
+  const [sessionExpired, setSessionExpired] = useState(false);
 
   const [feedback, setFeedback] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
+
+  const handleUnauthorized = useCallback(() => {
+    setSessionExpired(true);
+    setFeedback({
+      type: 'err',
+      text: isBn
+        ? 'আপনার অ্যাডমিন সেশনের মেয়াদ শেষ হয়ে গেছে বা সার্ভার রিস্টার্ট হয়েছে। অনুগ্রহ করে আবার লগইন করে পুনরায় চেষ্টা করুন।'
+        : 'Your admin session expired or the server restarted. Please sign in again to connect MongoDB.',
+    });
+  }, [isBn]);
 
   const loadStatus = useCallback(async () => {
     setLoading(true);
     setFeedback(null);
+    setSessionExpired(false);
     try {
       const url =
         scope === 'tenant' && tenantId
@@ -69,8 +107,12 @@ export const MongoConnectDialog: React.FC<MongoConnectDialogProps> = ({
       const res = await fetch(url, {
         headers: { Authorization: `Bearer ${token}` },
       });
+      if (res.status === 401) {
+        handleUnauthorized();
+        return;
+      }
       if (res.ok) {
-        const data = await res.json();
+        const data = await readJsonSafe(res);
         const info = data.integration as MongoIntegrationStatus;
         setStatusData(info);
         setDatabaseName(info.databaseName);
@@ -79,10 +121,12 @@ export const MongoConnectDialog: React.FC<MongoConnectDialogProps> = ({
         setUri('');
         onStatusChanged?.(info);
       }
+    } catch {
+      // ignore initial check network glitch
     } finally {
       setLoading(false);
     }
-  }, [baseEndpoint, onStatusChanged, scope, tenantId, token]);
+  }, [baseEndpoint, handleUnauthorized, onStatusChanged, scope, tenantId, token]);
 
   useEffect(() => {
     if (open) {
@@ -95,6 +139,9 @@ export const MongoConnectDialog: React.FC<MongoConnectDialogProps> = ({
   const handleTest = async () => {
     setBusyAction('test');
     setFeedback(null);
+    setSessionExpired(false);
+    const cleanedUri = cleanMongoUriInput(uri);
+    if (cleanedUri !== uri) setUri(cleanedUri);
     try {
       const res = await fetch(`${baseEndpoint}/test`, {
         method: 'POST',
@@ -103,14 +150,18 @@ export const MongoConnectDialog: React.FC<MongoConnectDialogProps> = ({
           Authorization: `Bearer ${token}`,
         },
         body: JSON.stringify({
-          uri: uri.trim(),
+          uri: cleanedUri,
           databaseName: databaseName.trim(),
           collectionPrefix: collectionPrefix.trim(),
           autoSync,
           ...(scope === 'tenant' && tenantId ? { tenantId } : {}),
         }),
       });
-      const data = await res.json();
+      if (res.status === 401) {
+        handleUnauthorized();
+        return;
+      }
+      const data = await readJsonSafe(res);
       if (!res.ok || !data.ok) {
         setFeedback({
           type: 'err',
@@ -135,6 +186,9 @@ export const MongoConnectDialog: React.FC<MongoConnectDialogProps> = ({
     e.preventDefault();
     setBusyAction('save');
     setFeedback(null);
+    setSessionExpired(false);
+    const cleanedUri = cleanMongoUriInput(uri);
+    if (cleanedUri !== uri) setUri(cleanedUri);
     try {
       const res = await fetch(`${baseEndpoint}/save`, {
         method: 'POST',
@@ -143,7 +197,7 @@ export const MongoConnectDialog: React.FC<MongoConnectDialogProps> = ({
           Authorization: `Bearer ${token}`,
         },
         body: JSON.stringify({
-          uri: uri.trim(),
+          uri: cleanedUri,
           databaseName: databaseName.trim(),
           collectionPrefix: collectionPrefix.trim(),
           autoSync,
@@ -151,7 +205,11 @@ export const MongoConnectDialog: React.FC<MongoConnectDialogProps> = ({
           ...(scope === 'tenant' && tenantId ? { tenantId } : {}),
         }),
       });
-      const data = await res.json();
+      if (res.status === 401) {
+        handleUnauthorized();
+        return;
+      }
+      const data = await readJsonSafe(res);
       if (!res.ok) {
         setFeedback({ type: 'err', text: data.error || 'Failed to save MongoDB connection.' });
       } else {
@@ -181,6 +239,7 @@ export const MongoConnectDialog: React.FC<MongoConnectDialogProps> = ({
   const handleSyncNow = async () => {
     setBusyAction('sync');
     setFeedback(null);
+    setSessionExpired(false);
     try {
       const res = await fetch(`${baseEndpoint}/sync`, {
         method: 'POST',
@@ -190,7 +249,11 @@ export const MongoConnectDialog: React.FC<MongoConnectDialogProps> = ({
         },
         body: JSON.stringify(scope === 'tenant' && tenantId ? { tenantId } : {}),
       });
-      const data = await res.json();
+      if (res.status === 401) {
+        handleUnauthorized();
+        return;
+      }
+      const data = await readJsonSafe(res);
       if (!res.ok) {
         setFeedback({ type: 'err', text: data.error || 'Sync failed.' });
       } else {
@@ -206,6 +269,8 @@ export const MongoConnectDialog: React.FC<MongoConnectDialogProps> = ({
             : `Sync complete: ${s.tenantsSynced} org(s), ${s.jobsSynced} circulars, and ${s.applicationsSynced} applications upserted to MongoDB.`,
         });
       }
+    } catch {
+      setFeedback({ type: 'err', text: 'Network error while syncing data to MongoDB.' });
     } finally {
       setBusyAction(null);
     }
@@ -214,6 +279,7 @@ export const MongoConnectDialog: React.FC<MongoConnectDialogProps> = ({
   const handleDisconnect = async () => {
     setBusyAction('delete');
     setFeedback(null);
+    setSessionExpired(false);
     try {
       const url =
         scope === 'tenant' && tenantId
@@ -223,8 +289,12 @@ export const MongoConnectDialog: React.FC<MongoConnectDialogProps> = ({
         method: 'DELETE',
         headers: { Authorization: `Bearer ${token}` },
       });
+      if (res.status === 401) {
+        handleUnauthorized();
+        return;
+      }
       if (res.ok) {
-        const data = await res.json();
+        const data = await readJsonSafe(res);
         setStatusData(data.integration);
         setConfirmDisconnect(false);
         setUri('');
@@ -233,7 +303,12 @@ export const MongoConnectDialog: React.FC<MongoConnectDialogProps> = ({
           type: 'ok',
           text: isBn ? 'MongoDB সংযোগ বিচ্ছিন্ন করা হয়েছে।' : 'MongoDB connection removed.',
         });
+      } else {
+        const data = await readJsonSafe(res);
+        setFeedback({ type: 'err', text: data.error || 'Failed to disconnect MongoDB.' });
       }
+    } catch {
+      setFeedback({ type: 'err', text: 'Network error while disconnecting MongoDB.' });
     } finally {
       setBusyAction(null);
     }
@@ -394,13 +469,25 @@ export const MongoConnectDialog: React.FC<MongoConnectDialogProps> = ({
         {/* Feedback Banner */}
         {feedback && (
           <div
-            className={`mt-4 rounded-xl border px-4 py-3 text-xs font-medium ${
+            className={`mt-4 flex flex-wrap items-center justify-between gap-3 rounded-xl border px-4 py-3 text-xs font-medium ${
               feedback.type === 'ok'
                 ? 'border-[var(--status-success)]/40 bg-[var(--status-success)]/10 text-[var(--status-success)]'
                 : 'border-[var(--status-danger)]/40 bg-[var(--status-danger)]/10 text-[var(--status-danger)]'
             }`}
           >
-            {feedback.text}
+            <span>{feedback.text}</span>
+            {sessionExpired && onSessionExpired && (
+              <button
+                type="button"
+                onClick={() => {
+                  onClose();
+                  onSessionExpired();
+                }}
+                className="rounded-lg bg-[var(--status-danger)] px-3 py-1.5 text-[11px] font-bold text-white hover:opacity-90"
+              >
+                {isBn ? 'পুনরায় লগইন করুন' : 'Sign In Again'}
+              </button>
+            )}
           </div>
         )}
 

@@ -6,11 +6,12 @@ import { decryptDocumentPayload } from './crypto.ts';
 import {
   formatMongoError,
   maskMongoUri,
+  sanitizeMongoUriInput,
   testMongoConnection,
   validateMongoUri,
 } from './mongoUtils.ts';
 
-export { formatMongoError, maskMongoUri, testMongoConnection, validateMongoUri };
+export { formatMongoError, maskMongoUri, sanitizeMongoUriInput, testMongoConnection, validateMongoUri };
 
 export async function syncDataToMongo(params: {
   uri: string;

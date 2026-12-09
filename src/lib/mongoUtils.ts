@@ -32,8 +32,23 @@ function isPrivateOrBlockedHost(hostname: string): boolean {
   return false;
 }
 
+export function sanitizeMongoUriInput(rawUri: string): string {
+  let cleaned = String(rawUri || '').trim();
+  // Strip accidental .env variable assignment prefix (e.g. MONGODB_URI="mongodb+srv://...")
+  cleaned = cleaned.replace(/^(?:export\s+)?(?:MONGODB_URI|MONGO_URI|MONGODB_CONNECTION_STRING|DATABASE_URL)\s*=\s*/i, '');
+  cleaned = cleaned.trim();
+  // Strip wrapping single or double quotes
+  if (
+    (cleaned.startsWith('"') && cleaned.endsWith('"')) ||
+    (cleaned.startsWith("'") && cleaned.endsWith("'"))
+  ) {
+    cleaned = cleaned.slice(1, -1).trim();
+  }
+  return cleaned;
+}
+
 export function validateMongoUri(rawUri: string): { ok: true; uri: string } | { ok: false; error: string } {
-  const uri = rawUri.trim();
+  const uri = sanitizeMongoUriInput(rawUri);
   if (!/^mongodb(\+srv)?:\/\//i.test(uri)) {
     return {
       ok: false,
@@ -73,7 +88,7 @@ export function validateMongoUri(rawUri: string): { ok: true; uri: string } | { 
 }
 
 export function maskMongoUri(uri: string): string {
-  return uri.replace(/^(mongodb(?:\+srv)?:\/\/[^:/?#]+:)([^@/?#]+)(@)/i, '$1****$3');
+  return sanitizeMongoUriInput(uri).replace(/^(mongodb(?:\+srv)?:\/\/[^:/?#]+:)([^@/?#]+)(@)/i, '$1****$3');
 }
 
 export function formatMongoError(err: unknown): string {

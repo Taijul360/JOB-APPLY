@@ -33,6 +33,7 @@ interface SuperAdminConsoleProps {
   onPreviewPublicPortal: () => void;
   onPublicPortalChanged: () => Promise<void> | void;
   onSignOut: () => void;
+  onSessionExpired?: () => void;
 }
 
 interface PlatformStats {
@@ -176,6 +177,7 @@ export const SuperAdminConsole: React.FC<SuperAdminConsoleProps> = ({
   onPreviewPublicPortal,
   onPublicPortalChanged,
   onSignOut,
+  onSessionExpired,
 }) => {
   const t = copy[lang];
   const [activeTab, setActiveTab] = useState<'orgs' | 'feed' | 'licensing'>('orgs');
@@ -1806,6 +1808,7 @@ export const SuperAdminConsole: React.FC<SuperAdminConsoleProps> = ({
         token={token}
         scope="platform"
         onStatusChanged={setMongoStatus}
+        onSessionExpired={onSessionExpired}
       />
     </div>
   );

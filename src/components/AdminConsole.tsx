@@ -50,6 +50,7 @@ interface AdminConsoleProps {
   onBackToSuperAdmin?: () => void;
   onTenantsUpdated: () => Promise<void> | void;
   onSignOut: () => void;
+  onSessionExpired?: () => void;
 }
 
 type AdminTab = 'analytics' | 'applications' | 'settings' | 'jobs';
@@ -104,6 +105,7 @@ export const AdminConsole: React.FC<AdminConsoleProps> = ({
   onBackToSuperAdmin,
   onTenantsUpdated,
   onSignOut,
+  onSessionExpired,
 }) => {
   const t = copy[lang];
   const [tenants, setTenants] = useState<Tenant[]>(initialTenants);
@@ -2410,6 +2412,7 @@ export const AdminConsole: React.FC<AdminConsoleProps> = ({
           currentTenant ? (lang === 'bn' ? currentTenant.nameBn : currentTenant.nameEn) : undefined
         }
         onStatusChanged={setMongoStatus}
+        onSessionExpired={onSessionExpired}
       />
     </div>
   );

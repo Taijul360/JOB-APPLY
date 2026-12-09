@@ -413,6 +413,16 @@ export default function App() {
                   setSuperFocusTenantId(null);
                   clearHashAndGoHome();
                 }}
+                onSessionExpired={() => {
+                  if (superFocusTenantId !== null && superAuth) {
+                    setSuperAuth(null);
+                    setSuperFocusTenantId(null);
+                    setAuthModalMode('super_admin');
+                  } else {
+                    setClientAuth(null);
+                    setAuthModalMode('client_admin');
+                  }
+                }}
               />
             );
           })()}
@@ -431,6 +441,11 @@ export default function App() {
                 setSuperAuth(null);
                 setSuperFocusTenantId(null);
                 clearHashAndGoHome();
+              }}
+              onSessionExpired={() => {
+                setSuperAuth(null);
+                setSuperFocusTenantId(null);
+                setAuthModalMode('super_admin');
               }}
             />
           )}

@@ -24,6 +24,7 @@ import {
   hashPassword,
   isSafeAssetOrHttpUrl,
   sanitizeCsvCell,
+  tryDecryptDocumentPayload,
   verifyCaptchaChallenge,
   verifyPassword,
 } from './lib/crypto.ts';
@@ -32,6 +33,7 @@ import {
   getIntegrationRow,
   maskMongoUri,
   mirrorApplicationToActiveMongo,
+  sanitizeMongoUriInput,
   syncDataToMongo,
   testMongoConnection,
   validateMongoUri,
@@ -2473,14 +2475,14 @@ function buildMongoStatusResponse(
   tenantId: number | null
 ) {
   if (!row) {
-    const envUri = scope === 'platform' ? process.env.MONGODB_URI : undefined;
-    if (envUri && envUri.trim()) {
+    const envUri = scope === 'platform' ? getEnvMongoUri() : '';
+    if (envUri) {
       return {
         configured: true,
         source: 'env' as const,
         scope,
         tenantId,
-        maskedUri: maskMongoUri(envUri.trim()),
+        maskedUri: maskMongoUri(envUri),
         databaseName: process.env.MONGODB_DB_NAME || 'banglabank_recruitment',
         collectionPrefix: '',
         autoSync: true,
@@ -2539,14 +2541,17 @@ async function resolveTargetMongoUri(
   row: typeof mongoIntegrations.$inferSelect | null,
   scope: 'platform' | 'tenant'
 ): Promise<string | null> {
-  if (suppliedUri && suppliedUri.trim()) {
-    return suppliedUri.trim();
+  const cleanedSupplied = sanitizeMongoUriInput(suppliedUri);
+  if (cleanedSupplied) {
+    return cleanedSupplied;
   }
   if (row) {
-    return decryptDocumentPayload(row.encryptedUri);
+    const decrypted = tryDecryptDocumentPayload(row.encryptedUri);
+    if (decrypted) return sanitizeMongoUriInput(decrypted);
   }
-  if (scope === 'platform' && process.env.MONGODB_URI) {
-    return process.env.MONGODB_URI.trim();
+  if (scope === 'platform') {
+    const envUri = getEnvMongoUri();
+    if (envUri) return envUri;
   }
   return null;
 }

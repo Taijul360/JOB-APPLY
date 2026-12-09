@@ -1,23 +1,64 @@
 import crypto from 'crypto';
 
-// Session/HMAC & document encryption keys: read from env with safe in-memory fallback
+// Session/HMAC & document encryption keys: read explicit env vars first, then derive a
+// deterministic deployment key via HKDF from runtime environment secrets/identifiers so
+// stateless serverless function containers verify each other's tokens consistently.
 const EPHEMERAL_HMAC_SECRET = crypto.randomBytes(32);
 const EPHEMERAL_DOC_KEY = crypto.randomBytes(32);
 
+function deriveDeploymentKey(purpose: 'hmac' | 'doc'): Buffer | null {
+  const seedParts = [
+    process.env.SESSION_SECRET,
+    process.env.DOCUMENT_ENCRYPTION_KEY,
+    process.env.SQL_PASSWORD,
+    process.env.PGPASSWORD,
+    process.env.MONGODB_URI,
+    process.env.MONGO_URI,
+    process.env.MONGODB_CONNECTION_STRING,
+    process.env.NETLIFY_DATABASE_URL,
+    process.env.DATABASE_URL,
+    process.env.GEMINI_API_KEY,
+    process.env.SUPER_ADMIN_PASSWORD,
+    process.env.SITE_ID,
+    process.env.URL,
+    process.env.APP_URL,
+    process.env.FIREBASE_PROJECT_ID,
+  ]
+    .filter((v): v is string => typeof v === 'string' && v.trim().length > 0)
+    .map((v) => v.trim());
+
+  if (seedParts.length === 0) {
+    return null;
+  }
+
+  const salt = Buffer.from(
+    (process.env.SITE_ID || process.env.APP_URL || process.env.URL || 'portal-runtime-salt').trim(),
+    'utf8'
+  );
+  const info = Buffer.from(
+    purpose === 'hmac' ? 'recruitment-session-hmac-v2' : 'recruitment-doc-aes256-v2',
+    'utf8'
+  );
+
+  return Buffer.from(
+    crypto.hkdfSync('sha256', Buffer.from(seedParts.join('|'), 'utf8'), salt, info, 32)
+  );
+}
+
 function getHmacKey(): Buffer {
-  const envSecret = process.env.SESSION_SECRET || process.env.DOCUMENT_ENCRYPTION_KEY;
+  const envSecret = process.env.SESSION_SECRET?.trim() || process.env.DOCUMENT_ENCRYPTION_KEY?.trim();
   if (envSecret && envSecret.length >= 16) {
     return crypto.createHash('sha256').update(envSecret).digest();
   }
-  return EPHEMERAL_HMAC_SECRET;
+  return deriveDeploymentKey('hmac') ?? EPHEMERAL_HMAC_SECRET;
 }
 
 function getDocEncryptionKey(): Buffer {
-  const envKey = process.env.DOCUMENT_ENCRYPTION_KEY;
+  const envKey = process.env.DOCUMENT_ENCRYPTION_KEY?.trim() || process.env.SESSION_SECRET?.trim();
   if (envKey && envKey.length >= 16) {
     return crypto.createHash('sha256').update(envKey).digest();
   }
-  return EPHEMERAL_DOC_KEY;
+  return deriveDeploymentKey('doc') ?? EPHEMERAL_DOC_KEY;
 }
 
 export function encryptDocumentPayload(plainBase64: string): string {
@@ -43,6 +84,15 @@ export function decryptDocumentPayload(payload: string): string {
     decipher.final(),
   ]);
   return decrypted.toString('utf8');
+}
+
+export function tryDecryptDocumentPayload(payload: string | null | undefined): string | null {
+  if (!payload) return null;
+  try {
+    return decryptDocumentPayload(payload);
+  } catch {
+    return null;
+  }
 }
 
 // Password hashing & verification with salted scrypt
