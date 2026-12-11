@@ -1,4 +1,7 @@
 import crypto from 'node:crypto';
+import fs from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
 import { connectLambda, getStore } from '@netlify/blobs';
 
 const CONFIG_STORE = 'banglabank-config';
@@ -6,6 +9,53 @@ const STATE_STORE = 'banglabank-state';
 const MASTER_KEY_BLOB = 'blob-master-key';
 const MONGO_CFG_BLOB = 'mongo-runtime-config-v1';
 const PORTAL_STATE_BLOB = 'portal-snapshot-v2';
+
+function getDiskCacheDir(): string {
+  const configured = process.env.PORTAL_DATA_DIR?.trim();
+  if (configured) return configured;
+  return path.join(os.tmpdir(), 'banglabank-portal-persistence');
+}
+
+async function ensureDiskDir(): Promise<string | null> {
+  try {
+    const dir = getDiskCacheDir();
+    await fs.mkdir(dir, { recursive: true, mode: 0o700 });
+    return dir;
+  } catch {
+    return null;
+  }
+}
+
+async function writeDiskFile(name: string, content: string): Promise<boolean> {
+  try {
+    const dir = await ensureDiskDir();
+    if (!dir) return false;
+    const target = path.join(dir, name);
+    const tmp = `${target}.${process.pid}.tmp`;
+    await fs.writeFile(tmp, content, { encoding: 'utf8', mode: 0o600 });
+    await fs.rename(tmp, target);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function readDiskFile(name: string): Promise<string | null> {
+  try {
+    const target = path.join(getDiskCacheDir(), name);
+    return await fs.readFile(target, 'utf8');
+  } catch {
+    return null;
+  }
+}
+
+async function deleteDiskFile(name: string): Promise<void> {
+  try {
+    await fs.unlink(path.join(getDiskCacheDir(), name));
+  } catch {
+    // ignore missing file
+  }
+}
 
 export interface PersistedMongoBlobConfig {
   encryptedUri: string;
@@ -26,6 +76,7 @@ export interface PersistedPortalSnapshot {
   documents: any[];
   mongoIntegrations: any[];
   superPasswordHash: string;
+  userMutated?: boolean;
   updatedAt: string;
 }
 
@@ -58,6 +109,10 @@ export function isNetlifyBlobsAvailable(): boolean {
   return Boolean(ctx && ctx.siteID && ctx.token);
 }
 
+export async function isLocalDiskPersistenceWritable(): Promise<boolean> {
+  return Boolean(await ensureDiskDir());
+}
+
 async function readBlobSafe<T = any>(
   storeName: string,
   key: string,
@@ -87,22 +142,43 @@ function cacheBlobSessionSeed(key: Buffer): void {
   }
 }
 
-async function getOrCreateBlobMasterKey(): Promise<Buffer | null> {
-  if (!isNetlifyBlobsAvailable()) return null;
+async function getOrCreateMasterKey(): Promise<Buffer | null> {
+  if (isNetlifyBlobsAvailable()) {
+    try {
+      const store = getStore(CONFIG_STORE);
+      const existing = await readBlobSafe<string>(CONFIG_STORE, MASTER_KEY_BLOB, 'text');
+      if (existing && /^[0-9a-f]{64}$/i.test(existing.trim())) {
+        const buf = Buffer.from(existing.trim(), 'hex');
+        cacheBlobSessionSeed(buf);
+        await writeDiskFile(`${MASTER_KEY_BLOB}.hex`, existing.trim());
+        return buf;
+      }
+      const generated = crypto.randomBytes(32);
+      const hex = generated.toString('hex');
+      await store.set(MASTER_KEY_BLOB, hex);
+      cacheBlobSessionSeed(generated);
+      await writeDiskFile(`${MASTER_KEY_BLOB}.hex`, hex);
+      return generated;
+    } catch (err) {
+      console.warn('Netlify Blobs master key warning:', err);
+    }
+  }
+
+  // Fallback to local/tmp key file when Netlify Blobs is unavailable
   try {
-    const store = getStore(CONFIG_STORE);
-    const existing = await readBlobSafe<string>(CONFIG_STORE, MASTER_KEY_BLOB, 'text');
-    if (existing && /^[0-9a-f]{64}$/i.test(existing.trim())) {
-      const buf = Buffer.from(existing.trim(), 'hex');
+    const existingDisk = await readDiskFile(`${MASTER_KEY_BLOB}.hex`);
+    if (existingDisk && /^[0-9a-f]{64}$/i.test(existingDisk.trim())) {
+      const buf = Buffer.from(existingDisk.trim(), 'hex');
       cacheBlobSessionSeed(buf);
       return buf;
     }
     const generated = crypto.randomBytes(32);
-    await store.set(MASTER_KEY_BLOB, generated.toString('hex'));
+    const hex = generated.toString('hex');
+    const saved = await writeDiskFile(`${MASTER_KEY_BLOB}.hex`, hex);
+    if (!saved) return null;
     cacheBlobSessionSeed(generated);
     return generated;
-  } catch (err) {
-    console.warn('Netlify Blobs master key warning:', err);
+  } catch {
     return null;
   }
 }
@@ -144,27 +220,31 @@ export async function savePersistedMongoConfigToBlobs(params: {
   scope: 'platform' | 'tenant';
   tenantId: number | null;
 }): Promise<boolean> {
-  if (!isNetlifyBlobsAvailable()) return false;
-  try {
-    const key = await getOrCreateBlobMasterKey();
-    if (!key) return false;
-    const store = getStore(CONFIG_STORE);
-    const payload: PersistedMongoBlobConfig = {
-      encryptedUri: encryptWithBlobKey(params.uri, key),
-      maskedUri: params.maskedUri,
-      databaseName: params.databaseName,
-      collectionPrefix: params.collectionPrefix || '',
-      autoSync: Boolean(params.autoSync),
-      scope: params.scope,
-      tenantId: params.tenantId ?? null,
-      updatedAt: new Date().toISOString(),
-    };
-    await store.setJSON(MONGO_CFG_BLOB, payload);
-    return true;
-  } catch (err) {
-    console.warn('Netlify Blobs Mongo config save warning:', err);
-    return false;
+  const key = await getOrCreateMasterKey();
+  if (!key) return false;
+  const payload: PersistedMongoBlobConfig = {
+    encryptedUri: encryptWithBlobKey(params.uri, key),
+    maskedUri: params.maskedUri,
+    databaseName: params.databaseName,
+    collectionPrefix: params.collectionPrefix || '',
+    autoSync: Boolean(params.autoSync),
+    scope: params.scope,
+    tenantId: params.tenantId ?? null,
+    updatedAt: new Date().toISOString(),
+  };
+
+  let savedToBlobs = false;
+  if (isNetlifyBlobsAvailable()) {
+    try {
+      const store = getStore(CONFIG_STORE);
+      await store.setJSON(MONGO_CFG_BLOB, payload);
+      savedToBlobs = true;
+    } catch (err) {
+      console.warn('Netlify Blobs Mongo config save warning:', err);
+    }
   }
+  const savedToDisk = await writeDiskFile(`${MONGO_CFG_BLOB}.json`, JSON.stringify(payload));
+  return savedToBlobs || savedToDisk;
 }
 
 export async function loadPersistedMongoConfigFromBlobs(): Promise<{
@@ -177,76 +257,111 @@ export async function loadPersistedMongoConfigFromBlobs(): Promise<{
   tenantId: number | null;
   updatedAt: string;
 } | null> {
-  if (!isNetlifyBlobsAvailable()) return null;
-  try {
-    const key = await getOrCreateBlobMasterKey();
-    if (!key) return null;
-    const data = await readBlobSafe<PersistedMongoBlobConfig>(
-      CONFIG_STORE,
-      MONGO_CFG_BLOB,
-      'json'
-    );
-    if (!data || !data.encryptedUri) return null;
-    const uri = decryptWithBlobKey(data.encryptedUri, key);
-    if (!uri) return null;
-    return {
-      uri,
-      maskedUri: data.maskedUri,
-      databaseName: data.databaseName,
-      collectionPrefix: data.collectionPrefix || '',
-      autoSync: Boolean(data.autoSync),
-      scope: data.scope || 'platform',
-      tenantId: data.tenantId ?? null,
-      updatedAt: data.updatedAt,
-    };
-  } catch (err) {
-    console.warn('Netlify Blobs Mongo config load warning:', err);
-    return null;
+  const key = await getOrCreateMasterKey();
+  if (!key) return null;
+
+  let data: PersistedMongoBlobConfig | null = null;
+  if (isNetlifyBlobsAvailable()) {
+    try {
+      data = await readBlobSafe<PersistedMongoBlobConfig>(
+        CONFIG_STORE,
+        MONGO_CFG_BLOB,
+        'json'
+      );
+    } catch (err) {
+      console.warn('Netlify Blobs Mongo config load warning:', err);
+    }
   }
+
+  if (!data) {
+    const rawDisk = await readDiskFile(`${MONGO_CFG_BLOB}.json`);
+    if (rawDisk) {
+      try {
+        data = JSON.parse(rawDisk) as PersistedMongoBlobConfig;
+      } catch {
+        data = null;
+      }
+    }
+  }
+
+  if (!data || !data.encryptedUri) return null;
+  const uri = decryptWithBlobKey(data.encryptedUri, key);
+  if (!uri) return null;
+  return {
+    uri,
+    maskedUri: data.maskedUri,
+    databaseName: data.databaseName,
+    collectionPrefix: data.collectionPrefix || '',
+    autoSync: Boolean(data.autoSync),
+    scope: data.scope || 'platform',
+    tenantId: data.tenantId ?? null,
+    updatedAt: data.updatedAt,
+  };
 }
 
 export async function clearPersistedMongoConfigFromBlobs(): Promise<void> {
-  if (!isNetlifyBlobsAvailable()) return;
-  try {
-    const store = getStore(CONFIG_STORE);
-    await store.delete(MONGO_CFG_BLOB);
-  } catch {
-    // ignore cleanup failure
+  if (isNetlifyBlobsAvailable()) {
+    try {
+      const store = getStore(CONFIG_STORE);
+      await store.delete(MONGO_CFG_BLOB);
+    } catch {
+      // ignore cleanup failure
+    }
   }
+  await deleteDiskFile(`${MONGO_CFG_BLOB}.json`);
 }
 
 export async function savePortalStateToBlobs(
   snapshot: Omit<PersistedPortalSnapshot, 'updatedAt'>
 ): Promise<boolean> {
-  if (!isNetlifyBlobsAvailable()) return false;
-  try {
-    const store = getStore(STATE_STORE);
-    const payload: PersistedPortalSnapshot = {
-      ...snapshot,
-      updatedAt: new Date().toISOString(),
-    };
-    await store.setJSON(PORTAL_STATE_BLOB, payload);
-    return true;
-  } catch (err) {
-    console.warn('Netlify Blobs state save warning:', err);
-    return false;
+  const payload: PersistedPortalSnapshot = {
+    ...snapshot,
+    updatedAt: new Date().toISOString(),
+  };
+  let savedToBlobs = false;
+  if (isNetlifyBlobsAvailable()) {
+    try {
+      const store = getStore(STATE_STORE);
+      await store.setJSON(PORTAL_STATE_BLOB, payload);
+      savedToBlobs = true;
+    } catch (err) {
+      console.warn('Netlify Blobs state save warning:', err);
+    }
   }
+  const savedToDisk = await writeDiskFile(`${PORTAL_STATE_BLOB}.json`, JSON.stringify(payload));
+  return savedToBlobs || savedToDisk;
 }
 
 export async function loadPortalStateFromBlobs(): Promise<PersistedPortalSnapshot | null> {
-  if (!isNetlifyBlobsAvailable()) return null;
-  try {
-    const data = await readBlobSafe<PersistedPortalSnapshot>(
-      STATE_STORE,
-      PORTAL_STATE_BLOB,
-      'json'
-    );
-    if (!data || !Array.isArray(data.tenants) || data.tenants.length === 0) {
-      return null;
+  let blobData: PersistedPortalSnapshot | null = null;
+  let diskData: PersistedPortalSnapshot | null = null;
+
+  if (isNetlifyBlobsAvailable()) {
+    try {
+      blobData = await readBlobSafe<PersistedPortalSnapshot>(
+        STATE_STORE,
+        PORTAL_STATE_BLOB,
+        'json'
+      );
+    } catch (err) {
+      console.warn('Netlify Blobs state load warning:', err);
     }
-    return data;
-  } catch (err) {
-    console.warn('Netlify Blobs state load warning:', err);
-    return null;
   }
+
+  const rawDisk = await readDiskFile(`${PORTAL_STATE_BLOB}.json`);
+  if (rawDisk) {
+    try {
+      diskData = JSON.parse(rawDisk) as PersistedPortalSnapshot;
+    } catch {
+      diskData = null;
+    }
+  }
+
+  const validBlob = blobData && Array.isArray(blobData.tenants) && blobData.tenants.length > 0 ? blobData : null;
+  const validDisk = diskData && Array.isArray(diskData.tenants) && diskData.tenants.length > 0 ? diskData : null;
+
+  if (validBlob && validDisk) {
+    return (validDisk.updatedAt || '') > (validBlob.updatedAt || '') ? validDisk : validBlob;
+  }
+  return validBlob || validDisk;
 }

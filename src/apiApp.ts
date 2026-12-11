@@ -1909,6 +1909,39 @@ app.post(
   }
 );
 
+app.get(
+  '/api/super-admin/jobs',
+  requireAuth,
+  requireAdmin,
+  requireSuperAdmin,
+  async (_req, res) => {
+    try {
+      const [allTenants, allJobs, allApps] = await Promise.all([
+        db.select().from(tenants).orderBy(tenants.id),
+        db.select().from(jobPosts).orderBy(desc(jobPosts.id)),
+        db.select({ jobPostId: applications.jobPostId, status: applications.status }).from(applications),
+      ]);
+      const tenantMap = new Map(allTenants.map((t) => [t.id, t]));
+      const jobs = allJobs.map((j) => {
+        const t = tenantMap.get(j.tenantId);
+        const applicantCount = allApps.filter(
+          (a) => a.jobPostId === j.id && a.status !== 'draft'
+        ).length;
+        return {
+          ...decorateJobWithStatus(j, t),
+          tenantNameEn: t?.nameEn || 'Organization',
+          tenantNameBn: t?.nameBn || 'প্রতিষ্ঠান',
+          applicantCount,
+        };
+      });
+      res.json({ jobs });
+    } catch (error) {
+      console.error('Super Admin list jobs error:', error);
+      res.status(500).json({ error: 'Failed to load job circulars.' });
+    }
+  }
+);
+
 app.post(
   '/api/super-admin/tenants/:id/jobs',
   requireAuth,
@@ -2023,6 +2056,7 @@ app.delete(
   async (req: AuthRequest, res) => {
     try {
       const id = Number(req.params.id);
+      const force = String(req.query.force || '').toLowerCase() === 'true';
       const rows = await db.select().from(jobPosts).where(eq(jobPosts.id, id));
       const existing = rows[0];
       if (!existing) return res.status(404).json({ error: 'Job not found.' });
@@ -2032,12 +2066,16 @@ app.delete(
         .from(applications)
         .where(eq(applications.jobPostId, id));
 
-      if (referencingApps.length > 0) {
+      if (referencingApps.length > 0 && !force) {
         await db.update(jobPosts).set({ isActive: false }).where(eq(jobPosts.id, id));
         await setTenantJobCircularStatus(existing.tenantId, id, 'inactive');
         void mirrorJobToActiveMongo(id);
         void mirrorTenantToActiveMongo(existing.tenantId);
         return res.json({ ok: true, archived: true });
+      }
+
+      if (referencingApps.length > 0 && force) {
+        await db.update(applications).set({ jobPostId: null }).where(eq(applications.jobPostId, id));
       }
 
       await db.delete(jobPosts).where(eq(jobPosts.id, id));
@@ -2763,6 +2801,7 @@ app.patch('/api/admin/jobs/:id', requireAuth, requireAdmin, async (req: AuthRequ
 app.delete('/api/admin/jobs/:id', requireAuth, requireAdmin, async (req: AuthRequest, res) => {
   try {
     const id = Number(req.params.id);
+    const force = String(req.query.force || '').toLowerCase() === 'true';
     const rows = await db.select().from(jobPosts).where(eq(jobPosts.id, id));
     const existing = rows[0];
     if (!existing) return res.status(404).json({ error: 'Job not found.' });
@@ -2776,12 +2815,16 @@ app.delete('/api/admin/jobs/:id', requireAuth, requireAdmin, async (req: AuthReq
       .from(applications)
       .where(eq(applications.jobPostId, id));
 
-    if (referencingApps.length > 0) {
+    if (referencingApps.length > 0 && !force) {
       await db.update(jobPosts).set({ isActive: false }).where(eq(jobPosts.id, id));
       await setTenantJobCircularStatus(existing.tenantId, id, 'inactive');
       void mirrorJobToActiveMongo(id);
       void mirrorTenantToActiveMongo(existing.tenantId);
       return res.json({ ok: true, archived: true });
+    }
+
+    if (referencingApps.length > 0 && force) {
+      await db.update(applications).set({ jobPostId: null }).where(eq(applications.jobPostId, id));
     }
 
     await db.delete(jobPosts).where(eq(jobPosts.id, id));

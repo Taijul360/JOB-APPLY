@@ -24,6 +24,7 @@ import {
 } from './mongoUtils.ts';
 import {
   clearPersistedMongoConfigFromBlobs,
+  isLocalDiskPersistenceWritable,
   isNetlifyBlobsAvailable,
   loadPersistedMongoConfigFromBlobs,
   loadPortalStateFromBlobs,
@@ -61,6 +62,7 @@ declare global {
   var _runtimeUiMongoDbName: string | undefined;
   var _standaloneBlobsHydrated: boolean | undefined;
   var _standaloneBlobsHydratePromise: Promise<void> | undefined;
+  var _localDiskWritable: boolean | undefined;
   var _ephemeralStore:
     | {
         tenants: any[];
@@ -72,6 +74,7 @@ declare global {
         superPasswordHash: string;
         seeded: boolean;
         seedVersion?: number;
+        userMutated?: boolean;
       }
     | undefined;
 }
@@ -109,7 +112,15 @@ async function getMongoDb(): Promise<Db | null> {
   const uri = getEffectiveMongoUri();
   if (!uri) return null;
   if (global._standaloneMongoClient && global._standaloneMongoUri === uri) {
-    return global._standaloneMongoClient.db(getMongoDbName());
+    try {
+      const db = global._standaloneMongoClient.db(getMongoDbName());
+      await db.command({ ping: 1 });
+      return db;
+    } catch {
+      await global._standaloneMongoClient.close().catch(() => {});
+      global._standaloneMongoClient = undefined;
+      global._standaloneMongoUri = undefined;
+    }
   }
   for (let attempt = 0; attempt < 2; attempt++) {
     try {
@@ -483,7 +494,16 @@ function buildInitialSeedData() {
     superPasswordHash: hashPassword(superPassword),
     seeded: true,
     seedVersion: 2,
+    userMutated: false,
   };
+}
+
+export function isServerPersistenceActive(): boolean {
+  return Boolean(
+    getEnvMongoUri() ||
+      isNetlifyBlobsAvailable() ||
+      global._localDiskWritable
+  );
 }
 
 export async function hydrateStandalonePersistence(): Promise<void> {
@@ -494,10 +514,7 @@ export async function hydrateStandalonePersistence(): Promise<void> {
 
   global._standaloneBlobsHydratePromise = (async () => {
     try {
-      if (!isNetlifyBlobsAvailable()) {
-        global._standaloneBlobsHydrated = true;
-        return;
-      }
+      global._localDiskWritable = await isLocalDiskPersistenceWritable().catch(() => false);
 
       if (!getEnvMongoUri() && !global._runtimeUiMongoUri) {
         const savedMongo = await loadPersistedMongoConfigFromBlobs();
@@ -511,7 +528,6 @@ export async function hydrateStandalonePersistence(): Promise<void> {
       if (savedSnapshot && Array.isArray(savedSnapshot.tenants) && savedSnapshot.tenants.length > 0) {
         const freshSeed = buildInitialSeedData();
         let jobPosts = Array.isArray(savedSnapshot.jobPosts) ? savedSnapshot.jobPosts : freshSeed.jobPosts;
-        // One-time seamless upgrade if an older v1 snapshot only held the old 2 placeholder circulars
         if ((savedSnapshot.seedVersion ?? 1) < 2) {
           const hasLegacyPlaceholdersOnly =
             jobPosts.length <= 3 &&
@@ -534,6 +550,7 @@ export async function hydrateStandalonePersistence(): Promise<void> {
             savedSnapshot.superPasswordHash || freshSeed.superPasswordHash,
           seeded: true,
           seedVersion: 2,
+          userMutated: Boolean(savedSnapshot.userMutated),
         };
       }
       global._standaloneBlobsHydrated = true;
@@ -548,9 +565,11 @@ export async function hydrateStandalonePersistence(): Promise<void> {
   return global._standaloneBlobsHydratePromise;
 }
 
-async function persistEphemeralSnapshot(): Promise<void> {
-  if (!isNetlifyBlobsAvailable()) return;
+async function persistEphemeralSnapshot(markMutated = true): Promise<void> {
   const store = getEphemeralStore();
+  if (markMutated) {
+    store.userMutated = true;
+  }
   await savePortalStateToBlobs({
     seedVersion: 2,
     tenants: store.tenants,
@@ -559,7 +578,58 @@ async function persistEphemeralSnapshot(): Promise<void> {
     documents: store.documents,
     mongoIntegrations: store.mongoIntegrations,
     superPasswordHash: store.superPasswordHash,
+    userMutated: Boolean(store.userMutated),
   });
+}
+
+async function persistMongoSnapshotToBlobs(mongoDb: Db): Promise<void> {
+  try {
+    const [tenantsRows, jobRows, appRows, docRows, intRows, superUser] = await Promise.all([
+      mongoDb.collection('tenants').find().sort({ id: 1 }).toArray(),
+      mongoDb.collection('job_posts').find().sort({ id: 1 }).toArray(),
+      mongoDb.collection('applications').find().sort({ id: 1 }).toArray(),
+      mongoDb.collection('application_documents').find().toArray(),
+      mongoDb.collection('mongo_integrations').find().toArray(),
+      mongoDb.collection('users').findOne({ uid: 'local-superadmin' }),
+    ]);
+    if (tenantsRows.length === 0) return;
+
+    const stripId = (rows: any[]) => rows.map(({ _id: _omit, ...rest }) => rest);
+    const seed = buildInitialSeedData();
+    const superHash = superUser?.passwordHash || seed.superPasswordHash;
+    const cleanTenants = stripId(tenantsRows);
+    const cleanJobs = stripId(jobRows);
+    const cleanApps = stripId(appRows);
+    const cleanDocs = stripId(docRows);
+    const cleanInts = stripId(intRows);
+
+    // Keep fallback memory synchronized with live MongoDB
+    global._ephemeralStore = {
+      tenants: cleanTenants,
+      jobPosts: cleanJobs,
+      applications: cleanApps,
+      documents: cleanDocs,
+      otps: [],
+      mongoIntegrations: cleanInts,
+      superPasswordHash: superHash,
+      seeded: true,
+      seedVersion: 2,
+      userMutated: true,
+    };
+
+    await savePortalStateToBlobs({
+      seedVersion: 2,
+      tenants: cleanTenants,
+      jobPosts: cleanJobs,
+      applications: cleanApps,
+      documents: cleanDocs,
+      mongoIntegrations: cleanInts,
+      superPasswordHash: superHash,
+      userMutated: true,
+    });
+  } catch {
+    // Non-fatal fallback mirror
+  }
 }
 
 function getEphemeralStore() {
@@ -739,9 +809,8 @@ function buildStandaloneMongoStatus(
   const envUri = getEnvMongoUri();
   const runtimeUri = !envUri ? global._runtimeUiMongoUri || '' : '';
   const activeFallbackUri = envUri || runtimeUri;
-  const hasBlobs = isNetlifyBlobsAvailable();
   const dbMode = hasActiveMongoDb || Boolean(activeFallbackUri) ? ('mongodb' as const) : ('ephemeral' as const);
-  const persistent = Boolean(envUri || hasBlobs);
+  const persistent = isServerPersistenceActive();
 
   if (!row) {
     if (activeFallbackUri) {
@@ -902,23 +971,10 @@ export function mountStandaloneRouter(app: Express) {
     databaseName: string;
     collectionPrefix?: string;
     tenantId?: number | null;
-  }): Promise<{ tenantsSynced: number; jobsSynced: number; applicationsSynced: number }> {
+    preserveExistingIfTargetPopulated?: boolean;
+  }): Promise<{ tenantsSynced: number; jobsSynced: number; applicationsSynced: number; pulledFromExisting?: boolean }> {
     const check = validateMongoUri(params.uri);
     if (!check.ok) throw new Error(check.error);
-
-    const [tenantRows, jobRows, appRows, allDocs] = await Promise.all([
-      listTenants(params.sourceMongoDb).then((rows) =>
-        params.tenantId ? rows.filter((t) => t.id === params.tenantId) : rows
-      ),
-      listJobs(params.sourceMongoDb, params.tenantId || undefined),
-      listApplications(params.sourceMongoDb, params.tenantId || undefined),
-      listDocuments(params.sourceMongoDb),
-    ]);
-
-    const appIdSet = new Set(appRows.map((a) => a.id));
-    const docRows = params.tenantId
-      ? allDocs.filter((d) => appIdSet.has(d.applicationId))
-      : allDocs;
 
     const prefix = (params.collectionPrefix || '').trim();
     const client = new MongoClient(check.uri, {
@@ -928,6 +984,43 @@ export function mountStandaloneRouter(app: Express) {
     try {
       await client.connect();
       const targetDb = client.db(params.databaseName);
+
+      // If reconnecting from an untouched cold start and target MongoDB already holds saved data,
+      // preserve MongoDB data and pull it into Blobs instead of overwriting with defaults.
+      if (params.preserveExistingIfTargetPopulated && !params.sourceMongoDb) {
+        const existingTenantCount = await targetDb.collection(`${prefix}tenants`).countDocuments();
+        if (existingTenantCount > 0) {
+          if (!prefix) {
+            await persistMongoSnapshotToBlobs(targetDb);
+          }
+          const [tCount, jCount, aCount] = await Promise.all([
+            targetDb.collection(`${prefix}tenants`).countDocuments(),
+            targetDb.collection(`${prefix}job_posts`).countDocuments(),
+            targetDb.collection(`${prefix}applications`).countDocuments(),
+          ]);
+          return {
+            tenantsSynced: tCount,
+            jobsSynced: jCount,
+            applicationsSynced: aCount,
+            pulledFromExisting: true,
+          };
+        }
+      }
+
+      const [tenantRows, jobRows, appRows, allDocs] = await Promise.all([
+        listTenants(params.sourceMongoDb).then((rows) =>
+          params.tenantId ? rows.filter((t) => t.id === params.tenantId) : rows
+        ),
+        listJobs(params.sourceMongoDb, params.tenantId || undefined),
+        listApplications(params.sourceMongoDb, params.tenantId || undefined),
+        listDocuments(params.sourceMongoDb),
+      ]);
+
+      const appIdSet = new Set(appRows.map((a) => a.id));
+      const docRows = params.tenantId
+        ? allDocs.filter((d) => appIdSet.has(d.applicationId))
+        : allDocs;
+
       if (tenantRows.length > 0) {
         await targetDb.collection(`${prefix}tenants`).bulkWrite(
           tenantRows.map((t) => ({
@@ -972,6 +1065,11 @@ export function mountStandaloneRouter(app: Express) {
           }))
         );
       }
+      await targetDb.collection(`${prefix}app_meta`).updateOne(
+        { _id: 'seed_meta' as any },
+        { $set: { version: 2, updatedAt: new Date().toISOString() } },
+        { upsert: true }
+      );
       return {
         tenantsSynced: tenantRows.length,
         jobsSynced: jobRows.length,
@@ -984,7 +1082,9 @@ export function mountStandaloneRouter(app: Express) {
 
   async function runStandaloneAutoMirror(sourceMongoDb: Db | null, tenantId?: number | null) {
     try {
-      if (!sourceMongoDb) {
+      if (sourceMongoDb) {
+        await persistMongoSnapshotToBlobs(sourceMongoDb).catch(() => {});
+      } else {
         await persistEphemeralSnapshot().catch(() => {});
       }
       const integrations = sourceMongoDb
@@ -2136,7 +2236,30 @@ export function mountStandaloneRouter(app: Express) {
     res.json({ ok: true });
   });
 
-  // Super Admin Circular CRUD (for any organization)
+  // Super Admin Circular CRUD (for any or all organizations)
+  app.get('/api/super-admin/jobs', requireAuth, requireAdmin, requireSuperAdmin, async (_req, res) => {
+    const { mongoDb } = await getCtx();
+    const [allTenants, allJobs, allApps] = await Promise.all([
+      listTenants(mongoDb),
+      listJobs(mongoDb),
+      listApplications(mongoDb),
+    ]);
+    const tenantMap = new Map(allTenants.map((t) => [t.id, t]));
+    const jobs = allJobs.map((j) => {
+      const t = tenantMap.get(j.tenantId);
+      const applicantCount = allApps.filter(
+        (a) => a.jobPostId === j.id && a.status !== 'draft'
+      ).length;
+      return {
+        ...decorateJobWithStatus(j, t),
+        tenantNameEn: t?.nameEn || 'Organization',
+        tenantNameBn: t?.nameBn || 'প্রতিষ্ঠান',
+        applicantCount,
+      };
+    });
+    res.json({ jobs });
+  });
+
   app.post('/api/super-admin/tenants/:id/jobs', requireAuth, requireAdmin, requireSuperAdmin, async (req, res) => {
     const { mongoDb } = await getCtx();
     const tenantId = Number(req.params.id);
@@ -2193,13 +2316,36 @@ export function mountStandaloneRouter(app: Express) {
   app.delete('/api/super-admin/jobs/:id', requireAuth, requireAdmin, requireSuperAdmin, async (req, res) => {
     const { mongoDb } = await getCtx();
     const id = Number(req.params.id);
+    const force = String(req.query.force || '').toLowerCase() === 'true';
     const allJobs = await listJobs(mongoDb);
     const existing = allJobs.find((j) => j.id === id);
     if (!existing) return res.status(404).json({ error: 'Circular not found.' });
+    const apps = await listApplications(mongoDb, existing.tenantId);
+    const hasRefs = apps.some((a) => a.jobPostId === id);
+
+    if (hasRefs && !force) {
+      if (mongoDb) {
+        await mongoDb.collection('job_posts').updateOne({ id }, { $set: { isActive: false } });
+      } else {
+        existing.isActive = false;
+      }
+      await setTenantJobCircularStatus(mongoDb, existing.tenantId, id, 'inactive');
+      await runStandaloneAutoMirror(mongoDb, existing.tenantId);
+      return res.json({ ok: true, archived: true });
+    }
+
     if (mongoDb) {
+      if (hasRefs) {
+        await mongoDb.collection('applications').updateMany({ jobPostId: id }, { $set: { jobPostId: null } });
+      }
       await mongoDb.collection('job_posts').deleteOne({ id });
     } else {
       const s = getEphemeralStore();
+      if (hasRefs) {
+        s.applications.forEach((a) => {
+          if (a.jobPostId === id) a.jobPostId = null;
+        });
+      }
       s.jobPosts = s.jobPosts.filter((j) => j.id !== id);
     }
     await runStandaloneAutoMirror(mongoDb, existing.tenantId);
@@ -2269,12 +2415,14 @@ export function mountStandaloneRouter(app: Express) {
       const now = new Date().toISOString();
       let syncStats: any = null;
       if (parsed.data.syncNow) {
+        const localMutated = Boolean(getEphemeralStore().userMutated);
         syncStats = await runStandaloneSyncToMongo({
           sourceMongoDb: mongoDb,
           uri,
           databaseName: parsed.data.databaseName,
           collectionPrefix: parsed.data.collectionPrefix,
           tenantId: null,
+          preserveExistingIfTargetPopulated: !mongoDb && !localMutated,
         });
       }
 
@@ -2306,8 +2454,9 @@ export function mountStandaloneRouter(app: Express) {
       const targetDb = await getMongoDb().catch(() => mongoDb);
       if (targetDb) {
         await targetDb.collection('mongo_integrations').updateOne({ scope: 'platform', tenantId: null }, { $set: savedDoc }, { upsert: true });
-      }
-      if (!mongoDb) {
+        await ensureMongoSeeded(targetDb);
+        await persistMongoSnapshotToBlobs(targetDb);
+      } else {
         const s = getEphemeralStore();
         s.mongoIntegrations = s.mongoIntegrations.filter((i) => !(i.scope === 'platform' && i.tenantId === null));
         s.mongoIntegrations.push(savedDoc);
@@ -2823,16 +2972,39 @@ export function mountStandaloneRouter(app: Express) {
   app.delete('/api/admin/jobs/:id', requireAuth, requireAdmin, async (req: AuthRequest, res) => {
     const { mongoDb } = await getCtx();
     const id = Number(req.params.id);
+    const force = String(req.query.force || '').toLowerCase() === 'true';
     const allJobs = await listJobs(mongoDb);
     const existing = allJobs.find((j) => j.id === id);
     if (!existing) return res.status(404).json({ error: 'Job not found.' });
     if (req.adminUser?.tenantId && existing.tenantId !== req.adminUser.tenantId) {
       return res.status(403).json({ error: 'Forbidden.' });
     }
+    const apps = await listApplications(mongoDb, existing.tenantId);
+    const hasRefs = apps.some((a) => a.jobPostId === id);
+
+    if (hasRefs && !force) {
+      if (mongoDb) {
+        await mongoDb.collection('job_posts').updateOne({ id }, { $set: { isActive: false } });
+      } else {
+        existing.isActive = false;
+      }
+      await setTenantJobCircularStatus(mongoDb, existing.tenantId, id, 'inactive');
+      await runStandaloneAutoMirror(mongoDb, existing.tenantId);
+      return res.json({ ok: true, archived: true });
+    }
+
     if (mongoDb) {
+      if (hasRefs) {
+        await mongoDb.collection('applications').updateMany({ jobPostId: id }, { $set: { jobPostId: null } });
+      }
       await mongoDb.collection('job_posts').deleteOne({ id });
     } else {
       const s = getEphemeralStore();
+      if (hasRefs) {
+        s.applications.forEach((a) => {
+          if (a.jobPostId === id) a.jobPostId = null;
+        });
+      }
       s.jobPosts = s.jobPosts.filter((j) => j.id !== id);
     }
     await runStandaloneAutoMirror(mongoDb, existing.tenantId);
@@ -2888,12 +3060,14 @@ export function mountStandaloneRouter(app: Express) {
       const now = new Date().toISOString();
       let syncStats: any = null;
       if (parsed.data.syncNow) {
+        const localMutated = Boolean(getEphemeralStore().userMutated);
         syncStats = await runStandaloneSyncToMongo({
           sourceMongoDb: mongoDb,
           uri,
           databaseName: parsed.data.databaseName,
           collectionPrefix: parsed.data.collectionPrefix,
           tenantId,
+          preserveExistingIfTargetPopulated: !mongoDb && !localMutated,
         });
       }
 
@@ -2925,8 +3099,9 @@ export function mountStandaloneRouter(app: Express) {
       const targetDb = await getMongoDb().catch(() => mongoDb);
       if (targetDb) {
         await targetDb.collection('mongo_integrations').updateOne({ scope: 'tenant', tenantId }, { $set: savedDoc }, { upsert: true });
-      }
-      if (!mongoDb) {
+        await ensureMongoSeeded(targetDb);
+        await persistMongoSnapshotToBlobs(targetDb);
+      } else {
         const s = getEphemeralStore();
         s.mongoIntegrations = s.mongoIntegrations.filter((i) => !(i.scope === 'tenant' && i.tenantId === tenantId));
         s.mongoIntegrations.push(savedDoc);

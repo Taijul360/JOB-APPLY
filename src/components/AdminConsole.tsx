@@ -185,6 +185,8 @@ export const AdminConsole: React.FC<AdminConsoleProps> = ({
   const [jobModalOpen, setJobModalOpen] = useState(false);
   const [jobForm, setJobForm] = useState<JobFormState>(makeDefaultJobForm);
   const [jobError, setJobError] = useState<string | null>(null);
+  const [jobActionBanner, setJobActionBanner] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
+  const [confirmDeleteJobId, setConfirmDeleteJobId] = useState<number | null>(null);
 
   useEffect(() => {
     setTenants(initialTenants);
@@ -593,6 +595,16 @@ export const AdminConsole: React.FC<AdminConsoleProps> = ({
         setJobError(data.error || 'Failed to save job circular.');
       } else {
         setJobModalOpen(false);
+        setJobActionBanner({
+          type: 'ok',
+          text: isEdit
+            ? lang === 'bn'
+              ? `সার্কুলার (${jobForm.code}) সফলভাবে আপডেট ও সংরক্ষণ করা হয়েছে।`
+              : `Circular ${jobForm.code} updated and saved.`
+            : lang === 'bn'
+            ? `নতুন সার্কুলার (${jobForm.code}) প্রকাশিত ও সংরক্ষিত হয়েছে।`
+            : `Circular ${jobForm.code} published and saved.`,
+        });
         await loadAdminData();
         await onTenantsUpdated();
       }
@@ -603,8 +615,9 @@ export const AdminConsole: React.FC<AdminConsoleProps> = ({
 
   const handleSetJobStatus = async (job: JobPost, nextStatus: CircularStatus) => {
     setActionBusy(true);
+    setJobActionBanner(null);
     try {
-      await fetch(`/api/admin/jobs/${job.id}`, {
+      const res = await fetch(`/api/admin/jobs/${job.id}`, {
         method: 'PATCH',
         headers: {
           'Content-Type': 'application/json',
@@ -615,8 +628,25 @@ export const AdminConsole: React.FC<AdminConsoleProps> = ({
           isActive: nextStatus === 'active',
         }),
       });
-      await loadAdminData();
-      await onTenantsUpdated();
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        setJobActionBanner({
+          type: 'err',
+          text: data.error || 'Failed to update circular status.',
+        });
+      } else {
+        const label =
+          nextStatus === 'active' ? 'Active' : nextStatus === 'paused' ? 'Paused' : 'Deactivated';
+        setJobActionBanner({
+          type: 'ok',
+          text:
+            lang === 'bn'
+              ? `${job.code} সার্কুলারের স্ট্যাটাস ${label} করা হয়েছে।`
+              : `${job.code} circular set to ${label}.`,
+        });
+        await loadAdminData();
+        await onTenantsUpdated();
+      }
     } finally {
       setActionBusy(false);
     }
@@ -654,13 +684,38 @@ export const AdminConsole: React.FC<AdminConsoleProps> = ({
     }
   };
 
-  const handleDeleteJob = async (job: JobPost) => {
-    await fetch(`/api/admin/jobs/${job.id}`, {
-      method: 'DELETE',
-      headers: { Authorization: `Bearer ${token}` },
-    });
-    await loadAdminData();
-    await onTenantsUpdated();
+  const handleDeleteJob = async (job: JobPost, force = false) => {
+    setActionBusy(true);
+    setJobActionBanner(null);
+    try {
+      const res = await fetch(`/api/admin/jobs/${job.id}${force ? '?force=true' : ''}`, {
+        method: 'DELETE',
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        setJobActionBanner({
+          type: 'err',
+          text: data.error || 'Failed to delete circular.',
+        });
+      } else {
+        setConfirmDeleteJobId(null);
+        setJobActionBanner({
+          type: 'ok',
+          text: data.archived
+            ? lang === 'bn'
+              ? `${job.code}-এ আবেদন থাকায় আবেদনকারীর তথ্য সুরক্ষিত রাখতে সার্কুলারটি Deactivated করা হয়েছে।`
+              : `${job.code} had existing applicants and was Deactivated to protect applicant records.`
+            : lang === 'bn'
+            ? `${job.code} সার্কুলারটি স্থায়ীভাবে মুছে ফেলা হয়েছে।`
+            : `Circular ${job.code} deleted permanently.`,
+        });
+        await loadAdminData();
+        await onTenantsUpdated();
+      }
+    } finally {
+      setActionBusy(false);
+    }
   };
 
   const maxDaily = Math.max(1, ...(dashboard?.daily || []).map((d: { count: number }) => d.count));
@@ -2081,8 +2136,8 @@ export const AdminConsole: React.FC<AdminConsoleProps> = ({
                   </h2>
                   <p className="text-xs text-[var(--text-muted)]">
                     {lang === 'bn'
-                      ? 'আনলিমিটেড সার্কুলার তৈরি করুন এবং প্রতিটি সার্কুলার Active, Paused বা Inactive হিসেবে নিয়ন্ত্রণ করুন।'
-                      : 'Add unlimited circulars and control visibility with 3 states: Active (public), Paused (temporarily hidden), or Inactive (archived).'}
+                      ? 'আনলিমিটেড সার্কুলার তৈরি করুন এবং প্রতিটি সার্কুলার Active, Paused বা Deactivated হিসেবে নিয়ন্ত্রণ করুন।'
+                      : 'Add unlimited circulars and control visibility with 3 states: Active (public), Paused (temporarily hidden), or Deactivated (archived).'}
                   </p>
                 </div>
                 <button
@@ -2094,6 +2149,18 @@ export const AdminConsole: React.FC<AdminConsoleProps> = ({
                   <span>{lang === 'bn' ? 'নতুন সার্কুলার যোগ করুন' : 'Add Job Circular'}</span>
                 </button>
               </div>
+
+              {jobActionBanner && (
+                <div
+                  className={`card-surface px-4 py-3 text-xs font-medium ${
+                    jobActionBanner.type === 'ok'
+                      ? 'border-[var(--status-success)]/30 text-[var(--status-success)]'
+                      : 'border-[var(--status-danger)]/30 text-[var(--status-danger)]'
+                  }`}
+                >
+                  {jobActionBanner.text}
+                </div>
+              )}
 
               <div className="card-surface divide-y divide-[var(--border-hairline)]">
                 {tenantJobs.length === 0 ? (
@@ -2146,7 +2213,7 @@ export const AdminConsole: React.FC<AdminConsoleProps> = ({
                               [
                                 { id: 'active', label: 'Active', activeCls: 'bg-[var(--status-success)] text-white' },
                                 { id: 'paused', label: 'Paused', activeCls: 'bg-amber-600 text-white' },
-                                { id: 'inactive', label: 'Inactive', activeCls: 'bg-slate-600 text-white' },
+                                { id: 'inactive', label: 'Deactivated', activeCls: 'bg-slate-600 text-white' },
                               ] as const
                             ).map((st) => (
                               <button
@@ -2172,14 +2239,35 @@ export const AdminConsole: React.FC<AdminConsoleProps> = ({
                             <Edit3 className="h-3.5 w-3.5" />
                             <span>Edit</span>
                           </button>
-                          <button
-                            type="button"
-                            onClick={() => handleDeleteJob(j)}
-                            className="min-h-[36px] rounded-lg border border-[var(--border-hairline)] px-2.5 text-xs text-[var(--status-danger)] hover:bg-[var(--status-danger)]/10"
-                            aria-label={`Delete ${j.code}`}
-                          >
-                            <Trash2 className="h-3.5 w-3.5" />
-                          </button>
+                          {confirmDeleteJobId === j.id ? (
+                            <div className="inline-flex items-center gap-1">
+                              <button
+                                type="button"
+                                disabled={actionBusy}
+                                onClick={() => handleDeleteJob(j, true)}
+                                className="min-h-[36px] rounded-lg bg-[var(--status-danger)] px-2.5 text-xs font-bold text-white"
+                              >
+                                Confirm
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => setConfirmDeleteJobId(null)}
+                                className="min-h-[36px] rounded-lg border border-[var(--border-hairline)] px-2 text-xs"
+                              >
+                                Cancel
+                              </button>
+                            </div>
+                          ) : (
+                            <button
+                              type="button"
+                              disabled={actionBusy}
+                              onClick={() => setConfirmDeleteJobId(j.id)}
+                              className="min-h-[36px] rounded-lg border border-[var(--border-hairline)] px-2.5 text-xs text-[var(--status-danger)] hover:bg-[var(--status-danger)]/10"
+                              aria-label={`Delete ${j.code}`}
+                            >
+                              <Trash2 className="h-3.5 w-3.5" />
+                            </button>
+                          )}
                         </div>
                       </div>
                     );
@@ -2252,7 +2340,7 @@ export const AdminConsole: React.FC<AdminConsoleProps> = ({
                 >
                   <option value="active">Status: Active</option>
                   <option value="paused">Status: Paused</option>
-                  <option value="inactive">Status: Inactive</option>
+                  <option value="inactive">Status: Deactivated</option>
                 </select>
               </div>
 

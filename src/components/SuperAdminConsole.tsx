@@ -193,8 +193,11 @@ export const SuperAdminConsole: React.FC<SuperAdminConsoleProps> = ({
   onSessionExpired,
 }) => {
   const t = copy[lang];
-  const [activeTab, setActiveTab] = useState<'orgs' | 'feed' | 'licensing'>('orgs');
+  const [activeTab, setActiveTab] = useState<'orgs' | 'circulars' | 'feed' | 'licensing'>('orgs');
   const [orgs, setOrgs] = useState<Tenant[]>([]);
+  const [globalJobs, setGlobalJobs] = useState<
+    Array<JobPost & { tenantNameEn?: string; tenantNameBn?: string; applicantCount?: number }>
+  >([]);
   const [platformStats, setPlatformStats] = useState<PlatformStats | null>(null);
   const [recentGlobalApps, setRecentGlobalApps] = useState<GlobalFeedApp[]>([]);
   const [loading, setLoading] = useState(true);
@@ -204,6 +207,10 @@ export const SuperAdminConsole: React.FC<SuperAdminConsoleProps> = ({
   // Filters
   const [orgSearch, setOrgSearch] = useState('');
   const [orgFilter, setOrgFilter] = useState<'all' | 'active' | 'suspended' | 'expiring'>('all');
+  const [jobSearch, setJobSearch] = useState('');
+  const [jobTenantFilter, setJobTenantFilter] = useState<string>('all');
+  const [jobStatusFilter, setJobStatusFilter] = useState<'all' | CircularStatus>('all');
+  const [confirmDeleteJobId, setConfirmDeleteJobId] = useState<number | null>(null);
   const [feedSearch, setFeedSearch] = useState('');
   const [feedTenantFilter, setFeedTenantFilter] = useState<string>('all');
   const [feedStatusFilter, setFeedStatusFilter] = useState<string>('all');
@@ -267,8 +274,11 @@ export const SuperAdminConsole: React.FC<SuperAdminConsoleProps> = ({
   const loadOrgs = useCallback(async () => {
     setLoading(true);
     try {
-      const [res, mongoRes] = await Promise.all([
+      const [res, jobsRes, mongoRes] = await Promise.all([
         fetch('/api/super-admin/tenants', {
+          headers: { Authorization: `Bearer ${token}` },
+        }),
+        fetch('/api/super-admin/jobs', {
           headers: { Authorization: `Bearer ${token}` },
         }),
         fetch('/api/super-admin/integrations/mongodb', {
@@ -280,6 +290,10 @@ export const SuperAdminConsole: React.FC<SuperAdminConsoleProps> = ({
         setOrgs(data.tenants || []);
         setPlatformStats(data.platformStats || null);
         setRecentGlobalApps(data.recentGlobalApps || []);
+      }
+      if (jobsRes.ok) {
+        const jData = await jobsRes.json();
+        setGlobalJobs(jData.jobs || []);
       }
       if (mongoRes.ok) {
         const mData = await mongoRes.json();
@@ -342,6 +356,23 @@ export const SuperAdminConsole: React.FC<SuperAdminConsoleProps> = ({
       );
     });
   }, [recentGlobalApps, feedSearch, feedTenantFilter, feedStatusFilter]);
+
+  const filteredGlobalJobs = useMemo(() => {
+    const q = jobSearch.trim().toLowerCase();
+    return globalJobs.filter((j) => {
+      if (jobTenantFilter !== 'all' && String(j.tenantId) !== jobTenantFilter) return false;
+      const cStatus: CircularStatus = j.circularStatus || (j.isActive ? 'active' : 'paused');
+      if (jobStatusFilter !== 'all' && cStatus !== jobStatusFilter) return false;
+      if (!q) return true;
+      return (
+        j.code.toLowerCase().includes(q) ||
+        j.titleEn.toLowerCase().includes(q) ||
+        j.titleBn.toLowerCase().includes(q) ||
+        j.departmentEn.toLowerCase().includes(q) ||
+        (j.tenantNameEn || '').toLowerCase().includes(q)
+      );
+    });
+  }, [globalJobs, jobSearch, jobTenantFilter, jobStatusFilter]);
 
   const handleImageUpload = (field: 'logoUrl' | 'coverImageUrl', file: File) => {
     if (!['image/jpeg', 'image/png', 'image/webp'].includes(file.type)) {
@@ -655,14 +686,15 @@ export const SuperAdminConsole: React.FC<SuperAdminConsoleProps> = ({
 
   const handleSaveOrgJob = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!orgJobTenantId) return;
+    const targetTenantId = orgJobTenantId || orgs[0]?.id;
+    if (!targetTenantId) return;
     setBusy(true);
     setOrgJobError(null);
     try {
       const isEdit = Boolean(orgJobForm.id);
       const url = isEdit
         ? `/api/super-admin/jobs/${orgJobForm.id}`
-        : `/api/super-admin/tenants/${orgJobTenantId}/jobs`;
+        : `/api/super-admin/tenants/${targetTenantId}/jobs`;
       const res = await fetch(url, {
         method: isEdit ? 'PATCH' : 'POST',
         headers: {
@@ -681,7 +713,15 @@ export const SuperAdminConsole: React.FC<SuperAdminConsoleProps> = ({
         setOrgJobError(data.error || 'Failed to save circular.');
       } else {
         setOrgJobModalOpen(false);
-        await openInspector(orgJobTenantId);
+        setFeedback({
+          type: 'ok',
+          text: isEdit
+            ? `Circular ${orgJobForm.code} updated and saved.`
+            : `Circular ${orgJobForm.code} published and saved.`,
+        });
+        if (inspectorData?.tenant.id === targetTenantId) {
+          await openInspector(targetTenantId);
+        }
         await loadOrgs();
         await onPublicPortalChanged();
       }
@@ -696,6 +736,7 @@ export const SuperAdminConsole: React.FC<SuperAdminConsoleProps> = ({
     status: CircularStatus
   ) => {
     setBusy(true);
+    setFeedback(null);
     try {
       const res = await fetch(`/api/super-admin/jobs/${jobId}`, {
         method: 'PATCH',
@@ -708,27 +749,49 @@ export const SuperAdminConsole: React.FC<SuperAdminConsoleProps> = ({
           isActive: status === 'active',
         }),
       });
+      const data = await res.json().catch(() => ({}));
       if (res.ok) {
-        await openInspector(tenantId);
+        setFeedback({
+          type: 'ok',
+          text: `Circular status updated to ${status === 'inactive' ? 'Deactivated' : status === 'paused' ? 'Paused' : 'Active'}.`,
+        });
+        if (inspectorData?.tenant.id === tenantId) {
+          await openInspector(tenantId);
+        }
         await loadOrgs();
         await onPublicPortalChanged();
+      } else {
+        setFeedback({ type: 'err', text: data.error || 'Failed to update circular status.' });
       }
     } finally {
       setBusy(false);
     }
   };
 
-  const handleDeleteOrgJob = async (tenantId: number, jobId: number) => {
+  const handleDeleteOrgJob = async (tenantId: number, jobId: number, force = false) => {
     setBusy(true);
+    setFeedback(null);
     try {
-      const res = await fetch(`/api/super-admin/jobs/${jobId}`, {
+      const res = await fetch(`/api/super-admin/jobs/${jobId}${force ? '?force=true' : ''}`, {
         method: 'DELETE',
         headers: { Authorization: `Bearer ${token}` },
       });
+      const data = await res.json().catch(() => ({}));
       if (res.ok) {
-        await openInspector(tenantId);
+        setConfirmDeleteJobId(null);
+        setFeedback({
+          type: 'ok',
+          text: data.archived
+            ? 'Circular had existing applicants so it was Deactivated cleanly to preserve applicant records.'
+            : 'Circular deleted permanently.',
+        });
+        if (inspectorData?.tenant.id === tenantId) {
+          await openInspector(tenantId);
+        }
         await loadOrgs();
         await onPublicPortalChanged();
+      } else {
+        setFeedback({ type: 'err', text: data.error || 'Failed to delete circular.' });
       }
     } finally {
       setBusy(false);
@@ -967,6 +1030,17 @@ export const SuperAdminConsole: React.FC<SuperAdminConsoleProps> = ({
             }`}
           >
             Organizations & Portals ({orgs.length})
+          </button>
+          <button
+            type="button"
+            onClick={() => setActiveTab('circulars')}
+            className={`min-h-[40px] rounded-lg px-4 text-xs font-semibold transition-colors whitespace-nowrap ${
+              activeTab === 'circulars'
+                ? 'bg-[var(--brand-navy)] text-white'
+                : 'text-[var(--text-secondary)] hover:bg-[var(--surface-subtle)]'
+            }`}
+          >
+            Circulars Management ({globalJobs.length})
           </button>
           <button
             type="button"
@@ -1465,6 +1539,183 @@ export const SuperAdminConsole: React.FC<SuperAdminConsoleProps> = ({
               </table>
             </div>
           )}
+
+          {/* TAB 4: GLOBAL CIRCULARS MANAGEMENT (UNLIMITED) */}
+          {activeTab === 'circulars' && (
+            <div className="space-y-4">
+              <div className="card-surface flex flex-wrap items-center justify-between gap-3 p-4">
+                <div className="flex flex-wrap flex-1 items-center gap-3">
+                  <div className="relative min-w-[220px] flex-1 max-w-sm">
+                    <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-[var(--text-muted)]" />
+                    <input
+                      type="text"
+                      value={jobSearch}
+                      onChange={(e) => setJobSearch(e.target.value)}
+                      placeholder="Search code, position, department..."
+                      className="min-h-[40px] w-full rounded-lg border border-[var(--border-hairline)] pl-9 pr-3 text-xs"
+                    />
+                  </div>
+                  <select
+                    value={jobTenantFilter}
+                    onChange={(e) => setJobTenantFilter(e.target.value)}
+                    className="min-h-[40px] rounded-lg border border-[var(--border-hairline)] bg-[var(--surface-card)] px-3 text-xs font-medium"
+                  >
+                    <option value="all">All Organizations</option>
+                    {orgs.map((o) => (
+                      <option key={o.id} value={String(o.id)}>
+                        {o.nameEn}
+                      </option>
+                    ))}
+                  </select>
+                  <select
+                    value={jobStatusFilter}
+                    onChange={(e) => setJobStatusFilter(e.target.value as 'all' | CircularStatus)}
+                    className="min-h-[40px] rounded-lg border border-[var(--border-hairline)] bg-[var(--surface-card)] px-3 text-xs font-medium"
+                  >
+                    <option value="all">All Statuses</option>
+                    <option value="active">Active (Live)</option>
+                    <option value="paused">Paused</option>
+                    <option value="inactive">Deactivated</option>
+                  </select>
+                </div>
+
+                {orgs.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const defaultTenantId =
+                        jobTenantFilter !== 'all'
+                          ? Number(jobTenantFilter)
+                          : orgs.find((o) => o.isActivePublic)?.id || orgs[0].id;
+                      openCreateOrgJob(defaultTenantId);
+                    }}
+                    className="btn-primary inline-flex min-h-[40px] items-center gap-2 px-4 text-xs whitespace-nowrap"
+                  >
+                    <Plus className="h-4 w-4" />
+                    <span>Add New Circular</span>
+                  </button>
+                )}
+              </div>
+
+              <div className="card-surface overflow-x-auto">
+                <table className="w-full min-w-[960px] text-left text-xs">
+                  <thead>
+                    <tr className="border-b border-[var(--border-hairline)] bg-[var(--surface-subtle)] text-[var(--text-muted)]">
+                      <th className="px-4 py-3 font-semibold">Code</th>
+                      <th className="px-4 py-3 font-semibold">Organization</th>
+                      <th className="px-4 py-3 font-semibold">Position & Department</th>
+                      <th className="px-4 py-3 font-semibold">Vacancies / Apps</th>
+                      <th className="px-4 py-3 font-semibold">Deadline</th>
+                      <th className="px-4 py-3 font-semibold">Circular State</th>
+                      <th className="px-4 py-3 font-semibold text-right">Actions</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-[var(--border-hairline)]">
+                    {filteredGlobalJobs.length === 0 ? (
+                      <tr>
+                        <td colSpan={7} className="px-4 py-10 text-center text-[var(--text-muted)]">
+                          No job circulars match the current filter.
+                        </td>
+                      </tr>
+                    ) : (
+                      filteredGlobalJobs.map((j) => {
+                        const cStatus: CircularStatus =
+                          j.circularStatus || (j.isActive ? 'active' : 'paused');
+                        return (
+                          <tr key={j.id}>
+                            <td className="px-4 py-3 font-mono-tabular font-bold text-[var(--brand-primary)]">
+                              {j.code}
+                            </td>
+                            <td className="px-4 py-3 font-medium text-[var(--text-secondary)]">
+                              {j.tenantNameEn || `Org #${j.tenantId}`}
+                            </td>
+                            <td className="px-4 py-3">
+                              <p className="font-bold text-[var(--text-primary)]">{j.titleEn}</p>
+                              <p className="text-[11px] text-[var(--text-muted)]">{j.departmentEn}</p>
+                            </td>
+                            <td className="px-4 py-3 font-mono-tabular">
+                              <span className="font-semibold">{j.vacancies}</span> seats ·{' '}
+                              <span className="font-bold text-[var(--text-primary)]">
+                                {j.applicantCount ?? 0}
+                              </span>{' '}
+                              apps
+                            </td>
+                            <td className="px-4 py-3 font-mono-tabular">{j.deadlineDate}</td>
+                            <td className="px-4 py-3">
+                              <div className="inline-flex overflow-hidden rounded-lg border border-[var(--border-hairline)] bg-[var(--surface-subtle)] p-0.5">
+                                {(
+                                  [
+                                    { id: 'active', label: 'Active', activeCls: 'bg-[var(--status-success)] text-white' },
+                                    { id: 'paused', label: 'Paused', activeCls: 'bg-amber-600 text-white' },
+                                    { id: 'inactive', label: 'Deactivated', activeCls: 'bg-slate-600 text-white' },
+                                  ] as const
+                                ).map((st) => (
+                                  <button
+                                    key={st.id}
+                                    type="button"
+                                    disabled={busy}
+                                    onClick={() => handleOrgJobStatusChange(j.tenantId, j.id, st.id)}
+                                    className={`min-h-[30px] rounded-md px-2.5 text-[11px] font-semibold transition-colors ${
+                                      cStatus === st.id
+                                        ? st.activeCls
+                                        : 'text-[var(--text-secondary)] hover:bg-[var(--surface-card)]'
+                                    }`}
+                                  >
+                                    {st.label}
+                                  </button>
+                                ))}
+                              </div>
+                            </td>
+                            <td className="px-4 py-3 text-right">
+                              <div className="inline-flex items-center gap-1.5">
+                                <button
+                                  type="button"
+                                  onClick={() => openEditOrgJob(j.tenantId, j)}
+                                  className="inline-flex min-h-[32px] items-center gap-1 rounded-lg border border-[var(--border-hairline)] px-2.5 text-[11px] font-semibold text-[var(--text-primary)] hover:bg-[var(--surface-subtle)]"
+                                >
+                                  <Edit3 className="h-3 w-3" />
+                                  <span>Edit</span>
+                                </button>
+                                {confirmDeleteJobId === j.id ? (
+                                  <div className="inline-flex items-center gap-1">
+                                    <button
+                                      type="button"
+                                      disabled={busy}
+                                      onClick={() => handleDeleteOrgJob(j.tenantId, j.id, true)}
+                                      className="min-h-[32px] rounded-lg bg-[var(--status-danger)] px-2.5 text-[11px] font-bold text-white"
+                                    >
+                                      Confirm
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() => setConfirmDeleteJobId(null)}
+                                      className="min-h-[32px] rounded-lg border border-[var(--border-hairline)] px-2 text-[11px]"
+                                    >
+                                      Cancel
+                                    </button>
+                                  </div>
+                                ) : (
+                                  <button
+                                    type="button"
+                                    disabled={busy}
+                                    onClick={() => setConfirmDeleteJobId(j.id)}
+                                    className="min-h-[32px] rounded-lg border border-[var(--border-hairline)] px-2.5 text-[11px] text-[var(--status-danger)] hover:bg-[var(--status-danger)]/10"
+                                    aria-label={`Delete ${j.code}`}
+                                  >
+                                    <Trash2 className="h-3.5 w-3.5" />
+                                  </button>
+                                )}
+                              </div>
+                            </td>
+                          </tr>
+                        );
+                      })
+                    )}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          )}
         </>
       )}
 
@@ -1643,7 +1894,7 @@ export const SuperAdminConsole: React.FC<SuperAdminConsoleProps> = ({
                                   >
                                     <option value="active">Active</option>
                                     <option value="paused">Paused</option>
-                                    <option value="inactive">Inactive</option>
+                                    <option value="inactive">Deactivated</option>
                                   </select>
                                 </td>
                                 <td className="px-3 py-2 text-right">
@@ -2187,6 +2438,24 @@ export const SuperAdminConsole: React.FC<SuperAdminConsoleProps> = ({
                   {orgJobError}
                 </p>
               )}
+              {!orgJobForm.id && orgs.length > 0 && (
+                <div>
+                  <label className="mb-1 block text-xs font-semibold text-[var(--text-muted)]">
+                    Target Organization Portal
+                  </label>
+                  <select
+                    value={orgJobTenantId || orgs[0]?.id}
+                    onChange={(e) => setOrgJobTenantId(Number(e.target.value))}
+                    className="min-h-[42px] w-full rounded-lg border border-[var(--border-hairline)] bg-[var(--surface-card)] px-3 text-sm font-semibold"
+                  >
+                    {orgs.map((o) => (
+                      <option key={o.id} value={o.id}>
+                        {o.nameEn} ({o.idPrefix})
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              )}
               <div className="grid grid-cols-1 gap-3 sm:grid-cols-4">
                 <input
                   type="text"
@@ -2221,7 +2490,7 @@ export const SuperAdminConsole: React.FC<SuperAdminConsoleProps> = ({
                 >
                   <option value="active">Status: Active</option>
                   <option value="paused">Status: Paused</option>
-                  <option value="inactive">Status: Inactive</option>
+                  <option value="inactive">Status: Deactivated</option>
                 </select>
               </div>
 

@@ -6,6 +6,7 @@ import {
   getEffectiveMongoUri,
   getEnvMongoUri,
   hydrateStandalonePersistence,
+  isServerPersistenceActive,
   mountStandaloneRouter,
 } from '../../src/lib/mongoStandalone.ts';
 import {
@@ -34,7 +35,7 @@ app.get('/api/health', async (_req, res) => {
     status: 'ok',
     runtime: 'netlify-serverless',
     dbMode: hasAnyMongoUri ? 'mongodb' : 'ephemeral',
-    persistent: Boolean(hasMongoUriEnv || blobsActive),
+    persistent: isServerPersistenceActive(),
     hasMongoUriEnv,
     blobsActive,
   });
