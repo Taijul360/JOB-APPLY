@@ -221,6 +221,87 @@ export const mongoConfigSchema = z.object({
   tenantId: z.number().int().positive().optional(),
 });
 
+export const skillsArraySchema = z.array(z.string().trim().min(1).max(80)).max(30).default([]);
+
+export const CORE_DOC_TYPES = [
+  'photo',
+  'signature',
+  'nid',
+  'nid_front',
+  'nid_back',
+  'certificate',
+  'cv',
+  'reference_letter',
+  'skill_certificate',
+] as const;
+
+export function isAllowedDocType(docType: unknown): docType is string {
+  if (typeof docType !== 'string') return false;
+  if ((CORE_DOC_TYPES as readonly string[]).includes(docType)) return true;
+  return /^(certificate|skill_certificate|reference_letter)_[a-zA-Z0-9_-]{1,32}$/.test(docType);
+}
+
+export function isAcademicCertificateDocType(docType: string): boolean {
+  return docType === 'certificate' || docType.startsWith('certificate_');
+}
+
+export function isSkillCertificateDocType(docType: string): boolean {
+  return docType === 'skill_certificate' || docType.startsWith('skill_certificate_');
+}
+
+export function isReferenceLetterDocType(docType: string): boolean {
+  return docType === 'reference_letter' || docType.startsWith('reference_letter_');
+}
+
+export function sanitizeSkillsList(input: unknown): string[] {
+  if (!Array.isArray(input)) return [];
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const item of input) {
+    const s = String(item ?? '').trim().slice(0, 80);
+    if (!s) continue;
+    const key = s.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(s);
+    if (out.length >= 30) break;
+  }
+  return out;
+}
+
+export function parseDocumentsJson(documentsJson?: string | null): {
+  summaries: Record<string, { fileName: string; mimeType: string; fileSize: number }>;
+  skills: string[];
+} {
+  if (!documentsJson) return { summaries: {}, skills: [] };
+  try {
+    const parsed = JSON.parse(documentsJson);
+    if (!parsed || typeof parsed !== 'object') return { summaries: {}, skills: [] };
+    const skills = sanitizeSkillsList((parsed as Record<string, unknown>)._skills);
+    const summaries: Record<string, { fileName: string; mimeType: string; fileSize: number }> = {};
+    for (const [k, v] of Object.entries(parsed)) {
+      if (k === '_skills') continue;
+      if (v && typeof v === 'object') {
+        summaries[k] = v as { fileName: string; mimeType: string; fileSize: number };
+      }
+    }
+    return { summaries, skills };
+  } catch {
+    return { summaries: {}, skills: [] };
+  }
+}
+
+export function serializeDocumentsJson(
+  summaries: Record<string, { fileName: string; mimeType: string; fileSize: number }>,
+  skills: string[]
+): string {
+  const payload: Record<string, unknown> = { ...summaries };
+  if (skills.length > 0) {
+    payload._skills = skills;
+  }
+  return JSON.stringify(payload);
+}
+
 export type EducationEntry = z.infer<typeof educationEntrySchema>;
 export type ExperienceEntry = z.infer<typeof experienceEntrySchema>;
 

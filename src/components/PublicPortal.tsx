@@ -1,5 +1,4 @@
 import React, { useRef, useState } from 'react';
-import { MotionConfig, motion } from 'motion/react';
 import {
   AlertTriangle,
   ArrowRight,
@@ -237,10 +236,9 @@ export const PublicPortal: React.FC<PublicPortalProps> = ({
   }
 
   return (
-    <MotionConfig reducedMotion="user">
       <div className="space-y-10 pb-16 pt-6">
         {/* Hero Split */}
-        <section className="mx-auto max-w-[1200px] px-4 sm:px-6">
+        <section className="animate-fade-slide-up mx-auto max-w-[1200px] px-4 sm:px-6">
           <div className="card-surface overflow-hidden">
             <div className="grid grid-cols-1 items-stretch lg:grid-cols-12">
               <div className="flex flex-col justify-between p-6 sm:p-10 lg:col-span-7">
@@ -251,6 +249,10 @@ export const PublicPortal: React.FC<PublicPortalProps> = ({
                         key={tenant.logoUrl}
                         src={tenant.logoUrl}
                         alt={lang === 'bn' ? tenant.nameBn : tenant.nameEn}
+                        width={56}
+                        height={56}
+                        decoding="async"
+                        fetchPriority="high"
                         referrerPolicy="no-referrer"
                         onClick={handleLogoClick}
                         onError={() => setLogoImgError(true)}
@@ -318,16 +320,14 @@ export const PublicPortal: React.FC<PublicPortalProps> = ({
                 </div>
 
                 <div className="mt-7 flex flex-wrap items-center gap-2.5">
-                  <motion.button
+                  <button
                     type="button"
-                    whileHover={{ y: -1 }}
-                    whileTap={{ scale: 0.99 }}
                     onClick={() => onStartApply(activeJob?.id)}
-                    className="btn-primary inline-flex min-h-[46px] items-center gap-2 px-6 py-2.5 text-sm whitespace-nowrap"
+                    className="btn-primary inline-flex min-h-[46px] items-center gap-2 px-6 py-2.5 text-sm whitespace-nowrap hover:-translate-y-0.5 active:scale-[0.99]"
                   >
                     <span>{t.applyNow}</span>
                     <ArrowRight className="h-4 w-4" />
-                  </motion.button>
+                  </button>
 
                   <button
                     type="button"
@@ -378,6 +378,8 @@ export const PublicPortal: React.FC<PublicPortalProps> = ({
                     key={tenant.coverImageUrl || DEFAULT_COVER}
                     src={tenant.coverImageUrl || DEFAULT_COVER}
                     alt={lang === 'bn' ? tenant.nameBn : tenant.nameEn}
+                    decoding="async"
+                    fetchPriority="high"
                     referrerPolicy="no-referrer"
                     onError={() => setHeroImgError(true)}
                     className="h-full w-full object-cover object-bottom"
@@ -403,7 +405,10 @@ export const PublicPortal: React.FC<PublicPortalProps> = ({
 
         {/* Pre-Launch Checklist Strip (for selected position) */}
         {activeJob && (
-          <section className="mx-auto max-w-[1200px] px-4 sm:px-6">
+          <section
+            style={{ animationDelay: '70ms' }}
+            className="animate-fade-slide-up mx-auto max-w-[1200px] px-4 sm:px-6"
+          >
             <div className="mb-4 flex flex-wrap items-baseline justify-between gap-2">
               <h2 className="text-lg font-bold text-[var(--text-primary)]">
                 {t.checklistTitle} — {lang === 'bn' ? activeJob.titleBn : activeJob.titleEn}
@@ -474,7 +479,11 @@ export const PublicPortal: React.FC<PublicPortalProps> = ({
         )}
 
         {/* Open Circulars Directory */}
-        <section id="circulars" className="mx-auto max-w-[1200px] px-4 sm:px-6 scroll-mt-24">
+        <section
+          id="circulars"
+          style={{ animationDelay: '130ms' }}
+          className="animate-fade-slide-up mx-auto max-w-[1200px] px-4 sm:px-6 scroll-mt-24"
+        >
           <div className="mb-5 flex flex-wrap items-center justify-between gap-3">
             <h2 className="text-xl font-bold text-[var(--text-primary)]">{t.openPositions}</h2>
             <p className="text-sm text-[var(--text-muted)]">
@@ -493,12 +502,10 @@ export const PublicPortal: React.FC<PublicPortalProps> = ({
               {jobs.map((job) => {
                 const isSelected = job.id === activeJob?.id;
                 return (
-                  <motion.article
+                  <article
                     key={job.id}
-                    whileHover={{ y: -3 }}
-                    transition={{ duration: 0.18, ease: [0.16, 1, 0.3, 1] }}
                     onClick={() => setSelectedJobId(job.id)}
-                    className={`card-surface flex cursor-pointer flex-col justify-between p-6 transition-colors ${
+                    className={`card-surface interactive-card flex cursor-pointer flex-col justify-between p-6 ${
                       isSelected ? 'ring-2 ring-[var(--brand-primary)]' : 'hover:border-[var(--brand-primary)]'
                     }`}
                   >
@@ -552,7 +559,7 @@ export const PublicPortal: React.FC<PublicPortalProps> = ({
                       <span>{t.selectAndApply}</span>
                       <ArrowRight className="h-4 w-4" />
                     </button>
-                  </motion.article>
+                  </article>
                 );
               })}
             </div>
@@ -567,7 +574,7 @@ export const PublicPortal: React.FC<PublicPortalProps> = ({
             aria-modal="true"
             aria-labelledby="preview-modal-title"
           >
-            <div className="card-surface max-h-[90vh] w-full max-w-xl overflow-y-auto p-6">
+            <div className="card-surface animate-modal-in max-h-[90vh] w-full max-w-xl overflow-y-auto p-6">
               <div className="flex items-center justify-between border-b border-[var(--border-hairline)] pb-3">
                 <h3 id="preview-modal-title" className="text-lg font-bold text-[var(--text-primary)]">
                   {t.previewForm}
@@ -591,7 +598,7 @@ export const PublicPortal: React.FC<PublicPortalProps> = ({
                   { s: '১', titleBn: 'পদ নির্বাচন', titleEn: 'Select Circular Position', descBn: 'পছন্দের পদ ও সার্কুলার নিশ্চিত করুন।', descEn: 'Choose your desired position and circular.' },
                   { s: '২', titleBn: 'ব্যক্তিগত তথ্য', titleEn: 'Personal Information', descBn: 'পূর্ণ নাম, পিতা/মাতার নাম, জন্ম তারিখ, NID, নিজ জেলা, মোবাইল, ইমেইল, ক্যাপচা।', descEn: 'Full name, parents name, DOB, NID, Home District, BD mobile, email, captcha.' },
                   { s: '৩', titleBn: 'শিক্ষা ও অভিজ্ঞতা', titleEn: 'Education & Experience', descBn: 'ডিগ্রি, প্রতিষ্ঠান, পাশের সন, GPA/CGPA এবং প্রযোজ্য কর্মঅভিজ্ঞতা।', descEn: 'Degrees, institutions, passing years, GPA/CGPA, and work history.' },
-                  { s: '৪', titleBn: 'ডকুমেন্ট আপলোড (AES-256)', titleEn: 'Document Upload (AES-256)', descBn: 'পাসপোর্ট ছবি, আবেদনকারীর স্বাক্ষর, NID স্ক্যান, সর্বশেষ সনদ ও CV (সর্বোচ্চ ২ MB)।', descEn: 'Passport photo, applicant signature, NID scan, certificate, and CV (max 2 MB each).' },
+                  { s: '৪', titleBn: 'ডকুমেন্ট আপলোড (AES-256)', titleEn: 'Document Upload (AES-256)', descBn: 'পাসপোর্ট ছবি, স্বাক্ষর, NID (সামনে/পেছনে), সব শিক্ষাগত সনদ, CV, রেফারেন্স লেটার এবং দক্ষতা ও স্কিল সার্টিফিকেট।', descEn: 'Passport photo, signature, NID front/back, all academic certificates, CV, Reference Letter, plus Skills & Skill Certificates.' },
                   { s: '৫', titleBn: 'পেমেন্ট গেট', titleEn: 'Payment Gate', descBn: `৳${tenant.feeAmount} ফি (${paymentChannels.map((c) => c.method).join('/')}) পরিশোধ করে TrxID জমা দিন।`, descEn: `Pay BDT ${tenant.feeAmount} fee and submit unique TrxID to unlock Step 6.` },
                   { s: '৬', titleBn: 'রিভিউ ও চূড়ান্ত সাবমিট', titleEn: 'Review & Final Submit', descBn: 'সব তথ্য যাচাই করে ঘোষণা চেকবক্সে টিক দিয়ে PDF রেজিস্ট্রেশন কার্ড সংগ্রহ করুন।', descEn: 'Verify summary, accept declaration, and download your PDF Registration Card.' },
                 ].map((item) => (
@@ -643,7 +650,7 @@ export const PublicPortal: React.FC<PublicPortalProps> = ({
             role="dialog"
             aria-modal="true"
           >
-            <div className="card-surface w-full max-w-md p-6">
+            <div className="card-surface animate-modal-in w-full max-w-md p-6">
               <div className="flex items-center justify-between border-b border-[var(--border-hairline)] pb-3">
                 <h3 className="text-lg font-bold text-[var(--text-primary)]">{t.resumeDraft}</h3>
                 <button
@@ -741,7 +748,7 @@ export const PublicPortal: React.FC<PublicPortalProps> = ({
             role="dialog"
             aria-modal="true"
           >
-            <div className="card-surface max-h-[90vh] w-full max-w-xl overflow-y-auto p-6">
+            <div className="card-surface animate-modal-in max-h-[90vh] w-full max-w-xl overflow-y-auto p-6">
               <div className="flex items-center justify-between border-b border-[var(--border-hairline)] pb-3">
                 <div className="flex items-center gap-2">
                   <FileSearch className="h-5 w-5 text-[var(--brand-primary)]" />
@@ -884,6 +891,5 @@ export const PublicPortal: React.FC<PublicPortalProps> = ({
           </div>
         )}
       </div>
-    </MotionConfig>
   );
 };

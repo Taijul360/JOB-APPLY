@@ -50,10 +50,15 @@ import {
 import type { CircularStatus, PaymentChannel } from './shared/types.ts';
 import {
   bulkApplicationUpdateSchema,
+  isAcademicCertificateDocType,
+  isAllowedDocType,
   jobPostSchema,
   jobPostUpdateSchema,
   mongoConfigSchema,
+  parseDocumentsJson,
   paymentSchema,
+  sanitizeSkillsList,
+  serializeDocumentsJson,
   step1Schema,
   step2Schema,
   step3Schema,
@@ -710,13 +715,21 @@ app.put('/api/applications/:draftToken/step/:stepNum', async (req, res) => {
 
     if (stepNum === 4) {
       const docs = await db
-        .select({ docType: applicationDocuments.docType })
+        .select({
+          docType: applicationDocuments.docType,
+          fileName: applicationDocuments.fileName,
+          mimeType: applicationDocuments.mimeType,
+          fileSize: applicationDocuments.fileSize,
+        })
         .from(applicationDocuments)
         .where(eq(applicationDocuments.applicationId, existing.id));
       const uploadedTypes = new Set(docs.map((d) => d.docType));
       const missing: string[] = [];
-      for (const reqDoc of ['photo', 'signature', 'certificate', 'cv']) {
+      for (const reqDoc of ['photo', 'signature', 'cv']) {
         if (!uploadedTypes.has(reqDoc)) missing.push(reqDoc);
+      }
+      if (!docs.some((d) => isAcademicCertificateDocType(d.docType))) {
+        missing.push('certificate');
       }
       const hasDualNid = uploadedTypes.has('nid_front') && uploadedTypes.has('nid_back');
       if (!hasDualNid && !uploadedTypes.has('nid')) {
@@ -728,9 +741,22 @@ app.put('/api/applications/:draftToken/step/:stepNum', async (req, res) => {
           error: `Please upload all required documents: ${missing.join(', ')}`,
         });
       }
+      const parsedDocsMeta = parseDocumentsJson(existing.documentsJson);
+      const nextSkills = Array.isArray(req.body?.skills)
+        ? sanitizeSkillsList(req.body.skills)
+        : parsedDocsMeta.skills;
+      const summaryMap: Record<string, { fileName: string; mimeType: string; fileSize: number }> = {};
+      for (const d of docs) {
+        summaryMap[d.docType] = {
+          fileName: d.fileName,
+          mimeType: d.mimeType,
+          fileSize: d.fileSize,
+        };
+      }
       const [updated] = await db
         .update(applications)
         .set({
+          documentsJson: serializeDocumentsJson(summaryMap, nextSkills),
           currentStep: Math.max(existing.currentStep, 5),
           maxStepReached: Math.max(existing.maxStepReached, 5),
           lastActivityAt: new Date(),
@@ -749,13 +775,47 @@ app.put('/api/applications/:draftToken/step/:stepNum', async (req, res) => {
   }
 });
 
-// Public: Upload & encrypt document (photo, signature, nid_front, nid_back, certificate, cv)
+// Public: Save applicant skills list on draft
+app.put('/api/applications/:draftToken/skills', async (req, res) => {
+  try {
+    const token = String(req.params.draftToken || '').trim();
+    const rows = await db
+      .select()
+      .from(applications)
+      .where(eq(applications.draftToken, token));
+    const appRow = rows[0];
+    if (!appRow) return res.status(404).json({ error: 'Draft not found.' });
+    if (appRow.status === 'verified' || appRow.status === 'submitted_pending') {
+      return res.status(400).json({ error: 'Cannot modify skills after submission.' });
+    }
+
+    const skills = sanitizeSkillsList(req.body?.skills);
+    const { summaries } = parseDocumentsJson(appRow.documentsJson);
+    const [updated] = await db
+      .update(applications)
+      .set({
+        documentsJson: serializeDocumentsJson(summaries, skills),
+        lastActivityAt: new Date(),
+        updatedAt: new Date(),
+      })
+      .where(eq(applications.id, appRow.id))
+      .returning();
+
+    void mirrorApplicationToActiveMongo(appRow.id);
+    res.json({ skills, application: updated });
+  } catch (error) {
+    console.error('Save skills error:', error);
+    res.status(500).json({ error: 'Failed to save skills.' });
+  }
+});
+
+// Public: Upload & encrypt document (photo, signature, nid_front, nid_back, certificate*, skill_certificate*, reference_letter*, cv)
 app.post('/api/applications/:draftToken/documents', async (req, res) => {
   try {
     const token = String(req.params.draftToken || '').trim();
     const { docType, fileName, mimeType, base64Data } = req.body || {};
 
-    if (!['photo', 'signature', 'nid', 'nid_front', 'nid_back', 'certificate', 'cv'].includes(docType)) {
+    if (!isAllowedDocType(docType)) {
       return res.status(400).json({ error: 'Invalid document type.' });
     }
 
@@ -839,7 +899,7 @@ app.post('/api/applications/:draftToken/documents', async (req, res) => {
       .from(applicationDocuments)
       .where(eq(applicationDocuments.applicationId, appRow.id));
 
-    const summaryMap: Record<string, unknown> = {};
+    const summaryMap: Record<string, { fileName: string; mimeType: string; fileSize: number }> = {};
     for (const d of allDocs) {
       summaryMap[d.docType] = {
         fileName: d.fileName,
@@ -847,11 +907,12 @@ app.post('/api/applications/:draftToken/documents', async (req, res) => {
         fileSize: d.fileSize,
       };
     }
+    const existingSkills = parseDocumentsJson(appRow.documentsJson).skills;
 
     await db
       .update(applications)
       .set({
-        documentsJson: JSON.stringify(summaryMap),
+        documentsJson: serializeDocumentsJson(summaryMap, existingSkills),
         lastActivityAt: new Date(),
         updatedAt: new Date(),
       })
@@ -882,6 +943,9 @@ app.delete('/api/applications/:draftToken/documents/:docType', async (req, res) 
       .where(eq(applications.draftToken, token));
     const appRow = rows[0];
     if (!appRow) return res.status(404).json({ error: 'Draft not found.' });
+    if (appRow.status === 'verified' || appRow.status === 'submitted_pending') {
+      return res.status(400).json({ error: 'Cannot modify documents after submission.' });
+    }
 
     await db
       .delete(applicationDocuments)
@@ -891,6 +955,34 @@ app.delete('/api/applications/:draftToken/documents/:docType', async (req, res) 
           eq(applicationDocuments.docType, docType)
         )
       );
+
+    const remainingDocs = await db
+      .select({
+        docType: applicationDocuments.docType,
+        fileName: applicationDocuments.fileName,
+        mimeType: applicationDocuments.mimeType,
+        fileSize: applicationDocuments.fileSize,
+      })
+      .from(applicationDocuments)
+      .where(eq(applicationDocuments.applicationId, appRow.id));
+
+    const summaryMap: Record<string, { fileName: string; mimeType: string; fileSize: number }> = {};
+    for (const d of remainingDocs) {
+      summaryMap[d.docType] = {
+        fileName: d.fileName,
+        mimeType: d.mimeType,
+        fileSize: d.fileSize,
+      };
+    }
+    const existingSkills = parseDocumentsJson(appRow.documentsJson).skills;
+    await db
+      .update(applications)
+      .set({
+        documentsJson: serializeDocumentsJson(summaryMap, existingSkills),
+        lastActivityAt: new Date(),
+        updatedAt: new Date(),
+      })
+      .where(eq(applications.id, appRow.id));
 
     void mirrorApplicationToActiveMongo(appRow.id);
     res.json({ ok: true });

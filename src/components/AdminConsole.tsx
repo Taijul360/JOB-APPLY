@@ -37,6 +37,12 @@ import type {
   PaymentChannel,
   Tenant,
 } from '../shared/types';
+import {
+  isAcademicCertificateDocType,
+  isReferenceLetterDocType,
+  isSkillCertificateDocType,
+  parseDocumentsJson,
+} from '../shared/validation';
 import { MongoConnectDialog } from './MongoConnectDialog';
 
 interface AdminConsoleProps {
@@ -753,6 +759,8 @@ export const AdminConsole: React.FC<AdminConsoleProps> = ({
       return [];
     }
   })();
+
+  const parsedDetailSkills = parseDocumentsJson(detailApp?.application.documentsJson).skills;
 
   return (
     <div className="mx-auto max-w-[1360px] px-4 py-6 sm:px-6">
@@ -2610,6 +2618,24 @@ export const AdminConsole: React.FC<AdminConsoleProps> = ({
                 </div>
               )}
 
+              {parsedDetailSkills.length > 0 && (
+                <div>
+                  <p className="mb-2 text-xs font-bold text-[var(--text-primary)]">
+                    Candidate Skills ({parsedDetailSkills.length})
+                  </p>
+                  <div className="flex flex-wrap gap-1.5 rounded-xl border border-[var(--border-hairline)] bg-[var(--surface-subtle)]/35 p-3">
+                    {parsedDetailSkills.map((skill) => (
+                      <span
+                        key={skill}
+                        className="rounded-lg border border-[var(--border-hairline)] bg-white px-2.5 py-1 text-xs font-semibold text-[var(--text-primary)]"
+                      >
+                        {skill}
+                      </span>
+                    ))}
+                  </div>
+                </div>
+              )}
+
               {/* Decrypted Documents (All Uploaded Docs with Image/PDF Preview + Zoom) */}
               {detailApp.documents.length > 0 && (
                 <div>
@@ -2626,8 +2652,18 @@ export const AdminConsole: React.FC<AdminConsoleProps> = ({
                         nid_back: 'NID — Back Side',
                         certificate: 'Academic Certificate',
                         cv: 'CV / Resume',
+                        reference_letter: 'Reference Letter',
+                        skill_certificate: 'Skill Certificate',
                       };
-                      const label = docLabels[doc.docType] || doc.docType;
+                      const label =
+                        docLabels[doc.docType] ||
+                        (isAcademicCertificateDocType(doc.docType)
+                          ? `Academic Certificate (${doc.docType.replace('certificate_', '#')})`
+                          : isSkillCertificateDocType(doc.docType)
+                          ? `Skill Certificate (${doc.docType.replace('skill_certificate_', '#')})`
+                          : isReferenceLetterDocType(doc.docType)
+                          ? `Reference Letter (${doc.docType.replace('reference_letter_', '#')})`
+                          : doc.docType);
                       const isImg =
                         doc.mimeType.startsWith('image/') ||
                         doc.dataUri.startsWith('data:image/');

@@ -21,6 +21,7 @@ import { copy } from '../shared/i18n';
 import type {
   ApplicationRecord,
   CustomFieldConfig,
+  DocType,
   DocumentMeta,
   JobPost,
   Lang,
@@ -30,6 +31,10 @@ import type {
 import {
   type EducationEntry,
   type ExperienceEntry,
+  isAcademicCertificateDocType,
+  isReferenceLetterDocType,
+  isSkillCertificateDocType,
+  parseDocumentsJson,
   paymentSchema,
   step2Schema,
   step3Schema,
@@ -123,9 +128,12 @@ export const ApplicationWizard: React.FC<ApplicationWizardProps> = ({
   ]);
   const [experience, setExperience] = useState<ExperienceEntry[]>([]);
 
-  // Step 4
+  // Step 4 (Documents + Skills)
   const [docs, setDocs] = useState<Record<string, DocumentMeta>>({});
   const [docPreviews, setDocPreviews] = useState<Record<string, string>>({});
+  const [skills, setSkills] = useState<string[]>([]);
+  const [skillInput, setSkillInput] = useState('');
+  const [savingSkills, setSavingSkills] = useState(false);
   const [previewDocModal, setPreviewDocModal] = useState<{
     label: string;
     mimeType: string;
@@ -247,6 +255,7 @@ export const ApplicationWizard: React.FC<ApplicationWizardProps> = ({
               }
               setDocs(docMap);
               setDocPreviews(previewMap);
+              setSkills(parseDocumentsJson(app.documentsJson).skills);
               if (app.paymentMethod) setPaymentMethod(app.paymentMethod);
               setSenderNumber(app.senderNumber || '');
               setTrxId(app.trxId || '');
@@ -436,11 +445,8 @@ export const ApplicationWizard: React.FC<ApplicationWizardProps> = ({
     }
   };
 
-  const handleUploadDoc = (
-    docType: 'photo' | 'signature' | 'nid_front' | 'nid_back' | 'certificate' | 'cv',
-    file: File
-  ) => {
-    if (!draftToken) return;
+  const uploadSingleDocAsync = async (docType: DocType | string, file: File): Promise<boolean> => {
+    if (!draftToken) return false;
     setErrorMsg(null);
 
     const isImgOnly = docType === 'photo' || docType === 'signature';
@@ -470,41 +476,144 @@ export const ApplicationWizard: React.FC<ApplicationWizardProps> = ({
           ? `${docType === 'photo' ? 'Passport photo' : 'Signature'} must be JPG, PNG, or WebP.`
           : 'Document must be JPG, PNG, WebP, or PDF.'
       );
-      return;
+      return false;
     }
     if (file.size > 2 * 1024 * 1024) {
       setErrorMsg(lang === 'bn' ? 'ফাইলের সাইজ সর্বোচ্চ ২ MB হতে হবে।' : 'File size must not exceed 2 MB.');
-      return;
+      return false;
     }
 
     setUploadingType(docType);
-    const reader = new FileReader();
-    reader.onload = async () => {
-      try {
-        const dataUri = String(reader.result || '');
-        const base64Data = dataUri.includes(',') ? dataUri.split(',')[1] || '' : dataUri;
-        const res = await fetch(`/api/applications/${draftToken}/documents`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            docType,
-            fileName: file.name,
-            mimeType: resolvedMime,
-            base64Data,
-          }),
-        });
-        const data = await res.json();
-        if (!res.ok) throw new Error(data.error || 'Upload failed');
-        setDocs((prev) => ({ ...prev, [docType]: data.document }));
-        setDocPreviews((prev) => ({ ...prev, [docType]: data.document?.dataUri || dataUri }));
+    try {
+      const dataUri = await new Promise<string>((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(String(reader.result || ''));
+        reader.onerror = () => reject(new Error('Could not read file'));
+        reader.readAsDataURL(file);
+      });
+      const base64Data = dataUri.includes(',') ? dataUri.split(',')[1] || '' : dataUri;
+      const res = await fetch(`/api/applications/${draftToken}/documents`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          docType,
+          fileName: file.name,
+          mimeType: resolvedMime,
+          base64Data,
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'Upload failed');
+      setDocs((prev) => ({ ...prev, [docType]: data.document }));
+      setDocPreviews((prev) => ({ ...prev, [docType]: data.document?.dataUri || dataUri }));
+      setLastSavedText(t.autoSaved);
+      return true;
+    } catch (err: any) {
+      setErrorMsg(err.message);
+      return false;
+    } finally {
+      setUploadingType(null);
+    }
+  };
+
+  const handleUploadDoc = (docType: DocType | string, file: File) => {
+    void uploadSingleDocAsync(docType, file);
+  };
+
+  const getNextIndexedDocType = (
+    prefix: 'certificate' | 'skill_certificate' | 'reference_letter',
+    takenKeys: Set<string>
+  ): string => {
+    if (prefix === 'certificate' && !takenKeys.has('certificate')) {
+      return 'certificate';
+    }
+    if (prefix === 'reference_letter' && !takenKeys.has('reference_letter')) {
+      return 'reference_letter';
+    }
+    let idx = prefix === 'skill_certificate' ? 1 : 2;
+    while (takenKeys.has(`${prefix}_${idx}`) && idx < 40) {
+      idx += 1;
+    }
+    return `${prefix}_${idx}`;
+  };
+
+  const handleUploadMultiFiles = async (
+    prefix: 'certificate' | 'skill_certificate' | 'reference_letter',
+    fileList: FileList | null
+  ) => {
+    if (!fileList || fileList.length === 0) return;
+    const files = Array.from(fileList).slice(0, 10);
+    const taken = new Set(Object.keys(docs));
+    for (const file of files) {
+      const nextKey = getNextIndexedDocType(prefix, taken);
+      taken.add(nextKey);
+      await uploadSingleDocAsync(nextKey, file);
+    }
+  };
+
+  const handleDeleteDoc = async (docType: string) => {
+    if (!draftToken) return;
+    setErrorMsg(null);
+    setUploadingType(docType);
+    try {
+      const res = await fetch(
+        `/api/applications/${draftToken}/documents/${encodeURIComponent(docType)}`,
+        { method: 'DELETE' }
+      );
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'Failed to remove document');
+      setDocs((prev) => {
+        const next = { ...prev };
+        delete next[docType];
+        return next;
+      });
+      setDocPreviews((prev) => {
+        const next = { ...prev };
+        delete next[docType];
+        return next;
+      });
+      setLastSavedText(t.autoSaved);
+    } catch (err: any) {
+      setErrorMsg(err.message);
+    } finally {
+      setUploadingType(null);
+    }
+  };
+
+  const persistSkills = async (nextSkills: string[]) => {
+    setSkills(nextSkills);
+    if (!draftToken) return;
+    setSavingSkills(true);
+    try {
+      const res = await fetch(`/api/applications/${draftToken}/skills`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ skills: nextSkills }),
+      });
+      if (res.ok) {
         setLastSavedText(t.autoSaved);
-      } catch (err: any) {
-        setErrorMsg(err.message);
-      } finally {
-        setUploadingType(null);
       }
-    };
-    reader.readAsDataURL(file);
+    } catch {
+      // will also sync on step 4 save
+    } finally {
+      setSavingSkills(false);
+    }
+  };
+
+  const handleAddSkill = (raw: string) => {
+    const clean = raw.trim().slice(0, 80);
+    if (!clean) return;
+    if (skills.some((s) => s.toLowerCase() === clean.toLowerCase())) {
+      setSkillInput('');
+      return;
+    }
+    if (skills.length >= 30) return;
+    setSkillInput('');
+    void persistSkills([...skills, clean]);
+  };
+
+  const handleRemoveSkill = (target: string) => {
+    void persistSkills(skills.filter((s) => s !== target));
   };
 
   const handleSaveStep4 = async () => {
@@ -515,10 +624,10 @@ export const ApplicationWizard: React.FC<ApplicationWizardProps> = ({
       const res = await fetch(`/api/applications/${draftToken}/step/4`, {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({}),
+        body: JSON.stringify({ skills }),
       });
       const data = await res.json();
-      if (!res.ok) throw new Error(data.error || 'Please upload all 6 required documents');
+      if (!res.ok) throw new Error(data.error || 'Please upload all required documents');
       setMaxStepReached((prev) => Math.max(prev, 5));
       transitionToStep(5);
       setLastSavedText(t.autoSaved);
@@ -1647,191 +1756,597 @@ export const ApplicationWizard: React.FC<ApplicationWizardProps> = ({
           </form>
         )}
 
-        {/* STEP 4: Document Upload (AES-256 Encrypted, Dual-Side NID, Full Image/PDF Previews) */}
-        {step === 4 && (
-          <div className="space-y-6">
-            <div>
-              <h2 className="text-xl font-bold text-[var(--text-primary)]">{t.step4}</h2>
-              <div className="mt-2 flex items-start gap-2.5 rounded-xl border border-[var(--border-hairline)] bg-[var(--surface-subtle)] p-3.5 text-xs text-[var(--text-secondary)]">
-                <Shield className="mt-0.5 h-4 w-4 shrink-0 text-[var(--brand-primary)]" />
-                <p>{t.encryptionNotice}</p>
-              </div>
-              {docs.nid && (!docs.nid_front || !docs.nid_back) && (
-                <div className="mt-2 rounded-xl border border-amber-500/35 bg-amber-500/10 px-3.5 py-2.5 text-xs font-medium text-amber-900">
-                  {lang === 'bn'
-                    ? 'আপনার পূর্ববর্তী ড্রাফটে একক NID ফাইল সংরক্ষিত আছে। চাইলে এখনই সামনের ও পেছনের অংশ আলাদাভাবে আপলোড করতে পারবেন।'
-                    : 'A legacy single NID file is present in your draft; you can upload Front and Back sides separately below.'}
-                </div>
-              )}
-            </div>
+        {/* STEP 4: Document Upload (AES-256 Encrypted, Multi-Certificates, Reference Letter, Skills & Skill Certificates) */}
+        {step === 4 && (() => {
+          const academicCertDocs = Object.values(docs).filter((d) =>
+            isAcademicCertificateDocType(d.docType)
+          );
+          const referenceLetterDocs = Object.values(docs).filter((d) =>
+            isReferenceLetterDocType(d.docType)
+          );
+          const skillCertDocs = Object.values(docs).filter((d) =>
+            isSkillCertificateDocType(d.docType)
+          );
 
-            <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
-              {(
-                [
-                  { type: 'photo', label: t.docPhoto, accept: 'image/jpeg,image/png,image/webp' },
-                  { type: 'signature', label: t.docSignature, accept: 'image/jpeg,image/png,image/webp' },
-                  { type: 'nid_front', label: t.docNidFront, accept: 'image/jpeg,image/png,image/webp,application/pdf' },
-                  { type: 'nid_back', label: t.docNidBack, accept: 'image/jpeg,image/png,image/webp,application/pdf' },
-                  { type: 'certificate', label: t.docCert, accept: 'image/jpeg,image/png,image/webp,application/pdf' },
-                  { type: 'cv', label: t.docCv, accept: 'image/jpeg,image/png,image/webp,application/pdf' },
-                ] as const
-              ).map((item) => {
-                const uploaded = docs[item.type];
-                const previewUri = docPreviews[item.type];
-                const isImagePreview = Boolean(
-                  previewUri &&
-                    (uploaded?.mimeType?.startsWith('image/') ||
-                      previewUri.startsWith('data:image/'))
-                );
-                const isPdfPreview = Boolean(
-                  previewUri &&
-                    (uploaded?.mimeType === 'application/pdf' ||
-                      previewUri.startsWith('data:application/pdf'))
-                );
-                const isBusy = uploadingType === item.type;
-                return (
-                  <div
-                    key={item.type}
-                    className="flex flex-col justify-between rounded-xl border border-[var(--border-hairline)] p-4"
-                  >
-                    <div>
-                      <p className="text-sm font-semibold text-[var(--text-primary)]">
-                        {item.label} *
+          const quickSkillSuggestions = [
+            'MS Excel & Office',
+            'Financial Analysis',
+            'Customer Service',
+            'Core Banking',
+            'Tally & Accounting',
+            'Data Analysis & MIS',
+            'Communication',
+          ];
+
+          const renderUploadedThumb = (docItem: DocumentMeta, titleLabel: string) => {
+            const previewUri = docPreviews[docItem.docType];
+            const isImg = Boolean(
+              previewUri &&
+                (docItem.mimeType?.startsWith('image/') || previewUri.startsWith('data:image/'))
+            );
+            const isPdf = Boolean(
+              previewUri &&
+                (docItem.mimeType === 'application/pdf' ||
+                  previewUri.startsWith('data:application/pdf'))
+            );
+            const isBusy = uploadingType === docItem.docType;
+
+            return (
+              <motion.div
+                key={docItem.docType}
+                initial={{ opacity: 0, y: 6 }}
+                animate={{ opacity: 1, y: 0 }}
+                exit={{ opacity: 0, y: -6 }}
+                transition={{ duration: 0.18, ease: [0.16, 1, 0.3, 1] }}
+                className="flex flex-col justify-between rounded-xl border border-[var(--border-hairline)] bg-[var(--surface-subtle)]/45 p-3"
+              >
+                <div>
+                  <div className="flex items-start justify-between gap-2">
+                    <div className="min-w-0">
+                      <p className="text-xs font-bold text-[var(--brand-primary)]">{titleLabel}</p>
+                      <p className="truncate text-xs font-medium text-[var(--text-primary)]">
+                        {docItem.fileName}
                       </p>
-
-                      {isImagePreview && previewUri && (
-                        <button
-                          type="button"
-                          onClick={() =>
-                            setPreviewDocModal({
-                              label: item.label,
-                              mimeType: uploaded?.mimeType || 'image/jpeg',
-                              dataUri: previewUri,
-                              fileName: uploaded?.fileName || `${item.type}.jpg`,
-                            })
-                          }
-                          className="group relative mt-3 block w-full overflow-hidden rounded-lg border border-[var(--border-hairline)] bg-white text-left"
-                        >
-                          <img
-                            src={previewUri}
-                            alt={item.label}
-                            className={`w-full ${
-                              item.type === 'photo'
-                                ? 'mx-auto h-32 w-28 object-cover'
-                                : item.type === 'signature'
-                                ? 'h-16 object-contain p-1.5'
-                                : 'h-32 object-contain p-1.5'
-                            }`}
-                          />
-                          <span className="absolute right-2 bottom-2 inline-flex items-center gap-1 rounded bg-black/70 px-2 py-0.5 text-[10px] font-semibold text-white">
-                            <ZoomIn className="h-3 w-3" />
-                            <span>{lang === 'bn' ? 'বড় করে দেখুন' : 'Preview'}</span>
-                          </span>
-                        </button>
-                      )}
-
-                      {isPdfPreview && previewUri && (
-                        <button
-                          type="button"
-                          onClick={() =>
-                            setPreviewDocModal({
-                              label: item.label,
-                              mimeType: 'application/pdf',
-                              dataUri: previewUri,
-                              fileName: uploaded?.fileName || `${item.type}.pdf`,
-                            })
-                          }
-                          className="mt-3 inline-flex min-h-[38px] items-center gap-2 rounded-lg border border-[var(--border-hairline)] bg-[var(--surface-subtle)] px-3 text-xs font-semibold text-[var(--brand-primary)] hover:bg-[var(--border-hairline)]"
-                        >
-                          <FileText className="h-4 w-4" />
-                          <span>{lang === 'bn' ? 'PDF প্রিভিউ দেখুন' : 'Preview PDF Document'}</span>
-                          <Eye className="h-3.5 w-3.5" />
-                        </button>
-                      )}
-
-                      {uploaded && (
-                        <motion.div
-                          key={uploaded.fileName}
-                          initial={{ opacity: 0, y: 4 }}
-                          animate={{ opacity: 1, y: 0 }}
-                          transition={{ duration: 0.2, ease: [0.16, 1, 0.3, 1] }}
-                          className="mt-3 flex items-center gap-2 text-xs font-medium text-[var(--status-success)]"
-                        >
-                          <span className="flex h-5 w-5 shrink-0 items-center justify-center rounded-full bg-[var(--status-success)]/15 text-[var(--status-success)]">
-                            <motion.svg
-                              viewBox="0 0 16 16"
-                              fill="none"
-                              className="h-3.5 w-3.5"
-                              aria-hidden="true"
-                            >
-                              <motion.path
-                                d="M3.5 8.5L6.5 11.5L12.5 4.5"
-                                stroke="currentColor"
-                                strokeWidth="2.2"
-                                strokeLinecap="round"
-                                strokeLinejoin="round"
-                                initial={{ pathLength: 0 }}
-                                animate={{ pathLength: 1 }}
-                                transition={{ duration: 0.26, ease: [0.16, 1, 0.3, 1] }}
-                              />
-                            </motion.svg>
-                          </span>
-                          <span className="truncate">{uploaded.fileName}</span>
-                          <span className="font-mono-tabular text-[var(--text-muted)]">
-                            ({Math.round(uploaded.fileSize / 1024)} KB)
-                          </span>
-                        </motion.div>
-                      )}
+                      <p className="font-mono-tabular text-[11px] text-[var(--text-muted)]">
+                        {Math.max(1, Math.round(docItem.fileSize / 1024))} KB
+                      </p>
                     </div>
-
-                    <label className="mt-4 flex min-h-[44px] cursor-pointer items-center justify-center gap-2 rounded-[10px] border border-dashed border-[var(--brand-primary)] bg-[var(--brand-primary)]/5 px-4 text-xs font-semibold text-[var(--brand-primary)] hover:bg-[var(--brand-primary)]/10">
-                      <Upload className="h-4 w-4" />
-                      <span>
-                        {isBusy
-                          ? lang === 'bn'
-                            ? 'এনক্রিপ্ট ও আপলোড হচ্ছে...'
-                            : 'Encrypting...'
-                          : uploaded
-                          ? lang === 'bn'
-                            ? 'পরিবর্তন করুন'
-                            : 'Replace File'
-                          : t.uploadFile}
-                      </span>
-                      <input
-                        type="file"
-                        accept={item.accept}
-                        onChange={(e) => {
-                          const f = e.target.files?.[0];
-                          if (f) handleUploadDoc(item.type, f);
-                        }}
-                        className="sr-only"
-                      />
-                    </label>
+                    <button
+                      type="button"
+                      disabled={isBusy}
+                      onClick={() => void handleDeleteDoc(docItem.docType)}
+                      aria-label={`${t.remove} ${docItem.fileName}`}
+                      className="inline-flex min-h-[32px] min-w-[32px] shrink-0 items-center justify-center rounded-lg border border-[var(--border-hairline)] bg-white text-[var(--status-danger)] hover:bg-[var(--status-danger)]/5 disabled:opacity-50"
+                    >
+                      <Trash2 className="h-3.5 w-3.5" />
+                    </button>
                   </div>
-                );
-              })}
-            </div>
 
-            <div className="hidden items-center justify-between pt-2 sm:flex">
-              <button
-                type="button"
-                onClick={() => goToStep(3)}
-                className="min-h-[44px] rounded-[10px] border border-[var(--border-hairline)] px-4 text-sm font-medium"
-              >
-                {t.back}
-              </button>
-              <button
-                type="button"
-                disabled={saving}
-                onClick={handleSaveStep4}
-                className="btn-primary inline-flex items-center gap-2 px-6 text-sm"
-              >
-                <span>{saving ? t.saving : t.saveNext}</span>
-                <ArrowRight className="h-4 w-4" />
-              </button>
+                  {isImg && previewUri && (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setPreviewDocModal({
+                          label: titleLabel,
+                          mimeType: docItem.mimeType,
+                          dataUri: previewUri,
+                          fileName: docItem.fileName,
+                        })
+                      }
+                      className="group relative mt-2.5 block w-full overflow-hidden rounded-lg border border-[var(--border-hairline)] bg-white text-left"
+                    >
+                      <img
+                        src={previewUri}
+                        alt={docItem.fileName}
+                        className="h-24 w-full object-contain p-1"
+                      />
+                      <span className="absolute right-1.5 bottom-1.5 inline-flex items-center gap-1 rounded bg-black/70 px-1.5 py-0.5 text-[10px] font-semibold text-white">
+                        <ZoomIn className="h-3 w-3" />
+                        <span>{lang === 'bn' ? 'দেখুন' : 'Preview'}</span>
+                      </span>
+                    </button>
+                  )}
+
+                  {isPdf && previewUri && (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setPreviewDocModal({
+                          label: titleLabel,
+                          mimeType: 'application/pdf',
+                          dataUri: previewUri,
+                          fileName: docItem.fileName,
+                        })
+                      }
+                      className="mt-2.5 inline-flex min-h-[34px] w-full items-center justify-center gap-1.5 rounded-lg border border-[var(--border-hairline)] bg-white px-2.5 text-xs font-semibold text-[var(--brand-primary)] hover:bg-[var(--surface-subtle)]"
+                    >
+                      <FileText className="h-3.5 w-3.5" />
+                      <span>{lang === 'bn' ? 'PDF প্রিভিউ' : 'Preview PDF'}</span>
+                    </button>
+                  )}
+                </div>
+
+                <label className="mt-2.5 flex min-h-[36px] cursor-pointer items-center justify-center gap-1.5 rounded-lg border border-[var(--border-hairline)] bg-white px-3 text-[11px] font-semibold text-[var(--text-secondary)] hover:border-[var(--brand-primary)] hover:text-[var(--brand-primary)]">
+                  <Upload className="h-3.5 w-3.5" />
+                  <span>{isBusy ? (lang === 'bn' ? 'আপলোড হচ্ছে...' : 'Uploading...') : lang === 'bn' ? 'পরিবর্তন করুন' : 'Replace'}</span>
+                  <input
+                    type="file"
+                    accept="image/jpeg,image/png,image/webp,application/pdf"
+                    onChange={(e) => {
+                      const f = e.target.files?.[0];
+                      e.target.value = '';
+                      if (f) handleUploadDoc(docItem.docType, f);
+                    }}
+                    className="sr-only"
+                  />
+                </label>
+              </motion.div>
+            );
+          };
+
+          return (
+            <div className="space-y-6">
+              <div>
+                <h2 className="text-xl font-bold text-[var(--text-primary)]">{t.step4}</h2>
+                <div className="mt-2 flex items-start gap-2.5 rounded-xl border border-[var(--border-hairline)] bg-[var(--surface-subtle)] p-3.5 text-xs text-[var(--text-secondary)]">
+                  <Shield className="mt-0.5 h-4 w-4 shrink-0 text-[var(--brand-primary)]" />
+                  <p>{t.encryptionNotice}</p>
+                </div>
+                {docs.nid && (!docs.nid_front || !docs.nid_back) && (
+                  <div className="mt-2 rounded-xl border border-amber-500/35 bg-amber-500/10 px-3.5 py-2.5 text-xs font-medium text-amber-900">
+                    {lang === 'bn'
+                      ? 'আপনার পূর্ববর্তী ড্রাফটে একক NID ফাইল সংরক্ষিত আছে। চাইলে এখনই সামনের ও পেছনের অংশ আলাদাভাবে আপলোড করতে পারবেন।'
+                      : 'A legacy single NID file is present in your draft; you can upload Front and Back sides separately below.'}
+                  </div>
+                )}
+              </div>
+
+              {/* 1. Core Required Identity & CV Grid */}
+              <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+                {(
+                  [
+                    { type: 'photo', label: t.docPhoto, accept: 'image/jpeg,image/png,image/webp' },
+                    { type: 'signature', label: t.docSignature, accept: 'image/jpeg,image/png,image/webp' },
+                    { type: 'nid_front', label: t.docNidFront, accept: 'image/jpeg,image/png,image/webp,application/pdf' },
+                    { type: 'nid_back', label: t.docNidBack, accept: 'image/jpeg,image/png,image/webp,application/pdf' },
+                    { type: 'cv', label: t.docCv, accept: 'image/jpeg,image/png,image/webp,application/pdf' },
+                  ] as const
+                ).map((item) => {
+                  const uploaded = docs[item.type];
+                  const previewUri = docPreviews[item.type];
+                  const isImagePreview = Boolean(
+                    previewUri &&
+                      (uploaded?.mimeType?.startsWith('image/') ||
+                        previewUri.startsWith('data:image/'))
+                  );
+                  const isPdfPreview = Boolean(
+                    previewUri &&
+                      (uploaded?.mimeType === 'application/pdf' ||
+                        previewUri.startsWith('data:application/pdf'))
+                  );
+                  const isBusy = uploadingType === item.type;
+                  return (
+                    <div
+                      key={item.type}
+                      className={`flex flex-col justify-between rounded-xl border border-[var(--border-hairline)] p-4 ${
+                        item.type === 'cv' ? 'sm:col-span-2' : ''
+                      }`}
+                    >
+                      <div>
+                        <p className="text-sm font-semibold text-[var(--text-primary)]">
+                          {item.label} *
+                        </p>
+
+                        {isImagePreview && previewUri && (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setPreviewDocModal({
+                                label: item.label,
+                                mimeType: uploaded?.mimeType || 'image/jpeg',
+                                dataUri: previewUri,
+                                fileName: uploaded?.fileName || `${item.type}.jpg`,
+                              })
+                            }
+                            className="group relative mt-3 block w-full overflow-hidden rounded-lg border border-[var(--border-hairline)] bg-white text-left"
+                          >
+                            <img
+                              src={previewUri}
+                              alt={item.label}
+                              className={`w-full ${
+                                item.type === 'photo'
+                                  ? 'mx-auto h-32 w-28 object-cover'
+                                  : item.type === 'signature'
+                                  ? 'h-16 object-contain p-1.5'
+                                  : 'h-32 object-contain p-1.5'
+                              }`}
+                            />
+                            <span className="absolute right-2 bottom-2 inline-flex items-center gap-1 rounded bg-black/70 px-2 py-0.5 text-[10px] font-semibold text-white">
+                              <ZoomIn className="h-3 w-3" />
+                              <span>{lang === 'bn' ? 'বড় করে দেখুন' : 'Preview'}</span>
+                            </span>
+                          </button>
+                        )}
+
+                        {isPdfPreview && previewUri && (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setPreviewDocModal({
+                                label: item.label,
+                                mimeType: 'application/pdf',
+                                dataUri: previewUri,
+                                fileName: uploaded?.fileName || `${item.type}.pdf`,
+                              })
+                            }
+                            className="mt-3 inline-flex min-h-[38px] items-center gap-2 rounded-lg border border-[var(--border-hairline)] bg-[var(--surface-subtle)] px-3 text-xs font-semibold text-[var(--brand-primary)] hover:bg-[var(--border-hairline)]"
+                          >
+                            <FileText className="h-4 w-4" />
+                            <span>{lang === 'bn' ? 'PDF প্রিভিউ দেখুন' : 'Preview PDF Document'}</span>
+                            <Eye className="h-3.5 w-3.5" />
+                          </button>
+                        )}
+
+                        {uploaded && (
+                          <motion.div
+                            key={uploaded.fileName}
+                            initial={{ opacity: 0, y: 4 }}
+                            animate={{ opacity: 1, y: 0 }}
+                            transition={{ duration: 0.2, ease: [0.16, 1, 0.3, 1] }}
+                            className="mt-3 flex items-center gap-2 text-xs font-medium text-[var(--status-success)]"
+                          >
+                            <span className="flex h-5 w-5 shrink-0 items-center justify-center rounded-full bg-[var(--status-success)]/15 text-[var(--status-success)]">
+                              <motion.svg
+                                viewBox="0 0 16 16"
+                                fill="none"
+                                className="h-3.5 w-3.5"
+                                aria-hidden="true"
+                              >
+                                <motion.path
+                                  d="M3.5 8.5L6.5 11.5L12.5 4.5"
+                                  stroke="currentColor"
+                                  strokeWidth="2.2"
+                                  strokeLinecap="round"
+                                  strokeLinejoin="round"
+                                  initial={{ pathLength: 0 }}
+                                  animate={{ pathLength: 1 }}
+                                  transition={{ duration: 0.26, ease: [0.16, 1, 0.3, 1] }}
+                                />
+                              </motion.svg>
+                            </span>
+                            <span className="truncate">{uploaded.fileName}</span>
+                            <span className="font-mono-tabular text-[var(--text-muted)]">
+                              ({Math.round(uploaded.fileSize / 1024)} KB)
+                            </span>
+                          </motion.div>
+                        )}
+                      </div>
+
+                      <label className="mt-4 flex min-h-[44px] cursor-pointer items-center justify-center gap-2 rounded-[10px] border border-dashed border-[var(--brand-primary)] bg-[var(--brand-primary)]/5 px-4 text-xs font-semibold text-[var(--brand-primary)] hover:bg-[var(--brand-primary)]/10">
+                        <Upload className="h-4 w-4" />
+                        <span>
+                          {isBusy
+                            ? lang === 'bn'
+                              ? 'এনক্রিপ্ট ও আপলোড হচ্ছে...'
+                              : 'Encrypting...'
+                            : uploaded
+                            ? lang === 'bn'
+                              ? 'পরিবর্তন করুন'
+                              : 'Replace File'
+                            : t.uploadFile}
+                        </span>
+                        <input
+                          type="file"
+                          accept={item.accept}
+                          onChange={(e) => {
+                            const f = e.target.files?.[0];
+                            e.target.value = '';
+                            if (f) handleUploadDoc(item.type, f);
+                          }}
+                          className="sr-only"
+                        />
+                      </label>
+                    </div>
+                  );
+                })}
+              </div>
+
+              {/* 2. Educational Certificates — Multiple Upload Section */}
+              <div className="space-y-3 rounded-xl border border-[var(--border-hairline)] p-4 sm:p-5">
+                <div className="flex flex-wrap items-start justify-between gap-2">
+                  <div>
+                    <p className="text-sm font-bold text-[var(--text-primary)]">
+                      {t.docCert} *
+                    </p>
+                    <p className="mt-0.5 text-xs text-[var(--text-muted)]">
+                      {lang === 'bn'
+                        ? 'শুধু সর্বশেষ সনদ নয় — এসএসসি, এইচএসসি, অনার্স/স্নাতক ও মাস্টার্স সহ সবগুলো শিক্ষাগত সনদপত্র একের পর এক যুক্ত করুন (কমপক্ষে ১টি আবশ্যক)।'
+                        : 'Upload all of your academic certificates one by one (SSC, HSC, Bachelor, Master’s). At least 1 academic certificate is required.'}
+                    </p>
+                  </div>
+                  <span className="font-mono-tabular text-xs font-semibold text-[var(--brand-primary)]">
+                    {academicCertDocs.length} {lang === 'bn' ? 'টি আপলোড হয়েছে' : 'uploaded'}
+                  </span>
+                </div>
+
+                {academicCertDocs.length > 0 && (
+                  <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3">
+                    <AnimatePresence initial={false}>
+                      {academicCertDocs.map((docItem, idx) =>
+                        renderUploadedThumb(
+                          docItem,
+                          lang === 'bn'
+                            ? `শিক্ষাগত সনদ #${idx + 1}`
+                            : `Academic Certificate #${idx + 1}`
+                        )
+                      )}
+                    </AnimatePresence>
+                  </div>
+                )}
+
+                <label className="flex min-h-[46px] cursor-pointer items-center justify-center gap-2 rounded-[10px] border border-dashed border-[var(--brand-primary)] bg-[var(--brand-primary)]/5 px-4 text-xs font-bold text-[var(--brand-primary)] hover:bg-[var(--brand-primary)]/10">
+                  <Plus className="h-4 w-4" />
+                  <span>
+                    {uploadingType?.startsWith('certificate')
+                      ? lang === 'bn'
+                        ? 'সনদ আপলোড হচ্ছে...'
+                        : 'Encrypting & Uploading...'
+                      : academicCertDocs.length === 0
+                      ? lang === 'bn'
+                        ? 'প্রথম শিক্ষাগত সনদপত্র আপলোড করুন'
+                        : 'Upload Academic Certificate'
+                      : t.docAddCert}
+                  </span>
+                  <input
+                    type="file"
+                    multiple
+                    accept="image/jpeg,image/png,image/webp,application/pdf"
+                    onChange={(e) => {
+                      const files = e.target.files;
+                      void handleUploadMultiFiles('certificate', files);
+                      e.target.value = '';
+                    }}
+                    className="sr-only"
+                  />
+                </label>
+              </div>
+
+              {/* 3. Dedicated Reference Letter Section */}
+              <div className="space-y-3 rounded-xl border border-[var(--border-hairline)] p-4 sm:p-5">
+                <div className="flex flex-wrap items-start justify-between gap-2">
+                  <div>
+                    <p className="text-sm font-bold text-[var(--text-primary)]">
+                      {t.docRefLetter}
+                    </p>
+                    <p className="mt-0.5 text-xs text-[var(--text-muted)]">
+                      {lang === 'bn'
+                        ? 'পূর্ববর্তী কর্মস্থল, শিক্ষক বা সুপারিশকারীর কাছ থেকে প্রাপ্ত রেফারেন্স লেটার এখানে আপলোড করুন।'
+                        : 'Upload a Reference Letter from your previous employer, supervisor, or academic referee (Optional / Recommended).'}
+                    </p>
+                  </div>
+                  <span className="font-mono-tabular text-xs font-semibold text-[var(--text-muted)]">
+                    {referenceLetterDocs.length} {lang === 'bn' ? 'টি আপলোড হয়েছে' : 'uploaded'}
+                  </span>
+                </div>
+
+                {referenceLetterDocs.length > 0 && (
+                  <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                    <AnimatePresence initial={false}>
+                      {referenceLetterDocs.map((docItem, idx) =>
+                        renderUploadedThumb(
+                          docItem,
+                          referenceLetterDocs.length > 1
+                            ? lang === 'bn'
+                              ? `রেফারেন্স লেটার #${idx + 1}`
+                              : `Reference Letter #${idx + 1}`
+                            : lang === 'bn'
+                            ? 'রেফারেন্স লেটার'
+                            : 'Reference Letter'
+                        )
+                      )}
+                    </AnimatePresence>
+                  </div>
+                )}
+
+                <label className="flex min-h-[44px] cursor-pointer items-center justify-center gap-2 rounded-[10px] border border-dashed border-[var(--brand-primary)]/70 bg-[var(--surface-subtle)] px-4 text-xs font-semibold text-[var(--brand-primary)] hover:bg-[var(--brand-primary)]/5">
+                  <Upload className="h-4 w-4" />
+                  <span>
+                    {uploadingType?.startsWith('reference_letter')
+                      ? lang === 'bn'
+                        ? 'রেফারেন্স লেটার আপলোড হচ্ছে...'
+                        : 'Uploading Reference Letter...'
+                      : referenceLetterDocs.length > 0
+                      ? lang === 'bn'
+                        ? 'আরও রেফারেন্স লেটার যোগ করুন'
+                        : 'Add Another Reference Letter'
+                      : t.docAddRefLetter}
+                  </span>
+                  <input
+                    type="file"
+                    multiple
+                    accept="image/jpeg,image/png,image/webp,application/pdf"
+                    onChange={(e) => {
+                      const files = e.target.files;
+                      void handleUploadMultiFiles('reference_letter', files);
+                      e.target.value = '';
+                    }}
+                    className="sr-only"
+                  />
+                </label>
+              </div>
+
+              {/* 4. Skills & Skill Certificates Section */}
+              <div className="space-y-4 rounded-xl border border-[var(--border-hairline)] p-4 sm:p-5">
+                <div className="flex flex-wrap items-start justify-between gap-2">
+                  <div>
+                    <h3 className="text-sm font-bold text-[var(--text-primary)]">
+                      {t.skillsSectionTitle}
+                    </h3>
+                    <p className="mt-0.5 text-xs text-[var(--text-muted)]">
+                      {lang === 'bn'
+                        ? 'আপনি কোন কোন স্কিলে দক্ষ তা লিখুন এবং সেই সাথে আপনার অর্জিত স্কিল সার্টিফিকেটসমূহ (যদি থাকে) আপলোড করুন।'
+                        : 'List your key technical, banking, or professional skills and upload any supporting Skill Certificates.'}
+                    </p>
+                  </div>
+                  {savingSkills && (
+                    <span className="text-[11px] font-medium text-[var(--text-muted)]">
+                      {t.saving}
+                    </span>
+                  )}
+                </div>
+
+                {/* Skills Input & Quick Suggestions */}
+                <div className="space-y-2.5">
+                  <label className="block text-xs font-semibold text-[var(--text-secondary)]">
+                    {t.skillsInputLabel}
+                  </label>
+                  <div className="flex gap-2">
+                    <input
+                      type="text"
+                      value={skillInput}
+                      maxLength={80}
+                      onChange={(e) => setSkillInput(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter') {
+                          e.preventDefault();
+                          handleAddSkill(skillInput);
+                        }
+                      }}
+                      placeholder={
+                        lang === 'bn'
+                          ? 'স্কিলের নাম লিখে যোগ করুন (যেমন: MS Excel, Core Banking)...'
+                          : 'Type a skill (e.g., MS Excel, Credit Analysis) and press Enter...'
+                      }
+                      className="min-h-[42px] flex-1 rounded-[10px] border border-[var(--border-hairline)] bg-[var(--surface-card)] px-3 text-sm"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => handleAddSkill(skillInput)}
+                      disabled={!skillInput.trim() || skills.length >= 30}
+                      className="btn-navy inline-flex min-h-[42px] items-center gap-1.5 px-4 text-xs disabled:opacity-50"
+                    >
+                      <Plus className="h-3.5 w-3.5" />
+                      <span>{t.addSkillBtn}</span>
+                    </button>
+                  </div>
+
+                  {/* Quick Suggestions */}
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <span className="text-[11px] font-medium text-[var(--text-muted)]">
+                      {lang === 'bn' ? 'জনপ্রিয় স্কিল:' : 'Suggested:'}
+                    </span>
+                    {quickSkillSuggestions.map((item) => {
+                      const alreadyAdded = skills.some(
+                        (s) => s.toLowerCase() === item.toLowerCase()
+                      );
+                      return (
+                        <button
+                          key={item}
+                          type="button"
+                          disabled={alreadyAdded || skills.length >= 30}
+                          onClick={() => handleAddSkill(item)}
+                          className="rounded-md border border-[var(--border-hairline)] bg-[var(--surface-subtle)] px-2 py-1 text-[11px] font-medium text-[var(--text-secondary)] hover:border-[var(--brand-primary)] hover:text-[var(--brand-primary)] disabled:opacity-45"
+                        >
+                          {alreadyAdded ? `✓ ${item}` : `+ ${item}`}
+                        </button>
+                      );
+                    })}
+                  </div>
+
+                  {/* Added Skills List */}
+                  {skills.length > 0 && (
+                    <div className="flex flex-wrap gap-2 pt-1">
+                      {skills.map((skill) => (
+                        <span
+                          key={skill}
+                          className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--brand-primary)]/35 bg-[var(--brand-primary)]/8 px-2.5 py-1 text-xs font-semibold text-[var(--text-primary)]"
+                        >
+                          <span>{skill}</span>
+                          <button
+                            type="button"
+                            onClick={() => handleRemoveSkill(skill)}
+                            aria-label={`${t.remove} ${skill}`}
+                            className="rounded p-0.5 text-[var(--text-muted)] hover:bg-[var(--status-danger)]/10 hover:text-[var(--status-danger)]"
+                          >
+                            <X className="h-3 w-3" />
+                          </button>
+                        </span>
+                      ))}
+                    </div>
+                  )}
+                </div>
+
+                {/* Skill Certificates Multi-Upload */}
+                <div className="space-y-3 border-t border-[var(--border-hairline)] pt-4">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <p className="text-xs font-bold text-[var(--text-primary)]">
+                      {t.docSkillCert}
+                    </p>
+                    <span className="font-mono-tabular text-xs font-semibold text-[var(--text-muted)]">
+                      {skillCertDocs.length} {lang === 'bn' ? 'টি আপলোড হয়েছে' : 'uploaded'}
+                    </span>
+                  </div>
+
+                  {skillCertDocs.length > 0 && (
+                    <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3">
+                      <AnimatePresence initial={false}>
+                        {skillCertDocs.map((docItem, idx) =>
+                          renderUploadedThumb(
+                            docItem,
+                            lang === 'bn'
+                              ? `স্কিল সার্টিফিকেট #${idx + 1}`
+                              : `Skill Certificate #${idx + 1}`
+                          )
+                        )}
+                      </AnimatePresence>
+                    </div>
+                  )}
+
+                  <label className="flex min-h-[44px] cursor-pointer items-center justify-center gap-2 rounded-[10px] border border-dashed border-[var(--brand-primary)]/70 bg-[var(--surface-subtle)] px-4 text-xs font-semibold text-[var(--brand-primary)] hover:bg-[var(--brand-primary)]/5">
+                    <Plus className="h-4 w-4" />
+                    <span>
+                      {uploadingType?.startsWith('skill_certificate')
+                        ? lang === 'bn'
+                          ? 'স্কিল সার্টিফিকেট আপলোড হচ্ছে...'
+                          : 'Uploading Skill Certificate...'
+                        : t.docAddSkillCert}
+                    </span>
+                    <input
+                      type="file"
+                      multiple
+                      accept="image/jpeg,image/png,image/webp,application/pdf"
+                      onChange={(e) => {
+                        const files = e.target.files;
+                        void handleUploadMultiFiles('skill_certificate', files);
+                        e.target.value = '';
+                      }}
+                      className="sr-only"
+                    />
+                  </label>
+                </div>
+              </div>
+
+              <div className="hidden items-center justify-between pt-2 sm:flex">
+                <button
+                  type="button"
+                  onClick={() => goToStep(3)}
+                  className="min-h-[44px] rounded-[10px] border border-[var(--border-hairline)] px-4 text-sm font-medium"
+                >
+                  {t.back}
+                </button>
+                <button
+                  type="button"
+                  disabled={saving}
+                  onClick={handleSaveStep4}
+                  className="btn-primary inline-flex items-center gap-2 px-6 text-sm"
+                >
+                  <span>{saving ? t.saving : t.saveNext}</span>
+                  <ArrowRight className="h-4 w-4" />
+                </button>
+              </div>
             </div>
-          </div>
-        )}
+          );
+        })()}
 
         {/* STEP 5: Payment Gate */}
         {step === 5 && (
@@ -2001,39 +2516,65 @@ export const ApplicationWizard: React.FC<ApplicationWizardProps> = ({
                 <div>
                   <span className="text-xs text-[var(--text-muted)]">{t.step4}</span>
                   <p className="font-semibold text-[var(--status-success)]">
-                    {Object.keys(docs).length}/6 {t.uploaded}
+                    {Object.keys(docs).length} {t.uploaded}
                   </p>
                 </div>
               </div>
 
               {Object.keys(docs).length > 0 && (
                 <div className="p-4">
-                  <p className="mb-2.5 text-xs font-semibold text-[var(--brand-primary)]">
-                    {t.step4}
-                  </p>
-                  <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-3 md:grid-cols-6">
-                    {[
-                      { key: 'photo', label: t.docPhoto },
-                      { key: 'signature', label: t.docSignature },
-                      { key: 'nid_front', label: t.docNidFront },
-                      { key: 'nid_back', label: t.docNidBack },
-                      { key: 'certificate', label: t.docCert },
-                      { key: 'cv', label: t.docCv },
-                    ].map((slot) => {
-                      const docMeta = docs[slot.key];
-                      const pUri = docPreviews[slot.key];
-                      if (!docMeta) return null;
+                  <div className="mb-2.5 flex flex-wrap items-center justify-between gap-2">
+                    <p className="text-xs font-semibold text-[var(--brand-primary)]">
+                      {t.step4} ({Object.keys(docs).length})
+                    </p>
+                    <button
+                      type="button"
+                      onClick={() => goToStep(4)}
+                      className="text-xs font-semibold text-[var(--brand-primary)] hover:underline"
+                    >
+                      {lang === 'bn'
+                        ? 'ডকুমেন্ট / রেফারেন্স লেটার সম্পাদনা করুন'
+                        : 'Edit Documents / Reference Letter'}
+                    </button>
+                  </div>
+                  <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-3 md:grid-cols-5">
+                    {Object.values(docs).map((docMeta) => {
+                      const pUri = docPreviews[docMeta.docType];
+                      const fixedLabelMap: Record<string, string> = {
+                        photo: t.docPhoto,
+                        signature: t.docSignature,
+                        nid: t.docNid,
+                        nid_front: t.docNidFront,
+                        nid_back: t.docNidBack,
+                        cv: t.docCv,
+                        reference_letter: lang === 'bn' ? 'রেফারেন্স লেটার' : 'Reference Letter',
+                      };
+                      const label =
+                        fixedLabelMap[docMeta.docType] ||
+                        (isAcademicCertificateDocType(docMeta.docType)
+                          ? lang === 'bn'
+                            ? `শিক্ষাগত সনদ (${docMeta.fileName})`
+                            : `Certificate (${docMeta.fileName})`
+                          : isSkillCertificateDocType(docMeta.docType)
+                          ? lang === 'bn'
+                            ? `স্কিল সনদ (${docMeta.fileName})`
+                            : `Skill Cert (${docMeta.fileName})`
+                          : isReferenceLetterDocType(docMeta.docType)
+                          ? lang === 'bn'
+                            ? `রেফারেন্স লেটার (${docMeta.fileName})`
+                            : `Reference (${docMeta.fileName})`
+                          : docMeta.docType);
                       const isImg =
                         docMeta.mimeType?.startsWith('image/') ||
                         pUri?.startsWith('data:image/');
                       return (
                         <button
-                          key={slot.key}
+                          key={docMeta.docType}
                           type="button"
                           onClick={() =>
                             pUri &&
                             setPreviewDocModal({
-                              label: slot.label,
+                              label,
                               mimeType: docMeta.mimeType,
                               dataUri: pUri,
                               fileName: docMeta.fileName,
@@ -2042,12 +2583,12 @@ export const ApplicationWizard: React.FC<ApplicationWizardProps> = ({
                           className="rounded-lg border border-[var(--border-hairline)] bg-[var(--surface-subtle)]/50 p-2 text-left hover:border-[var(--brand-primary)]"
                         >
                           <p className="truncate text-[10px] font-bold text-[var(--text-primary)]">
-                            {slot.label}
+                            {label}
                           </p>
                           {isImg && pUri ? (
                             <img
                               src={pUri}
-                              alt={slot.label}
+                              alt={label}
                               className="mt-1.5 h-16 w-full rounded bg-white object-contain p-0.5"
                             />
                           ) : (
@@ -2072,6 +2613,16 @@ export const ApplicationWizard: React.FC<ApplicationWizardProps> = ({
                     </li>
                   ))}
                 </ul>
+                {skills.length > 0 && (
+                  <div className="mt-3 border-t border-[var(--border-hairline)] pt-2.5">
+                    <p className="text-xs font-semibold text-[var(--brand-primary)]">
+                      {lang === 'bn' ? 'দক্ষতাসমূহ (Skills)' : 'Skills'}
+                    </p>
+                    <p className="mt-1 text-xs text-[var(--text-secondary)]">
+                      {skills.join(' · ')}
+                    </p>
+                  </div>
+                )}
               </div>
 
               <div className="flex flex-wrap items-center justify-between gap-3 p-4 text-sm">

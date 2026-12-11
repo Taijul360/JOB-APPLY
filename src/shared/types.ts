@@ -85,9 +85,26 @@ export interface JobPost {
   circularStatus?: CircularStatus;
 }
 
+export type CoreDocType =
+  | 'photo'
+  | 'signature'
+  | 'nid'
+  | 'nid_front'
+  | 'nid_back'
+  | 'certificate'
+  | 'cv'
+  | 'reference_letter'
+  | 'skill_certificate';
+
+export type DocType =
+  | CoreDocType
+  | `certificate_${string}`
+  | `skill_certificate_${string}`
+  | `reference_letter_${string}`;
+
 export interface DocumentMeta {
   id?: number;
-  docType: 'photo' | 'signature' | 'nid' | 'nid_front' | 'nid_back' | 'certificate' | 'cv';
+  docType: DocType;
   fileName: string;
   mimeType: string;
   fileSize: number;

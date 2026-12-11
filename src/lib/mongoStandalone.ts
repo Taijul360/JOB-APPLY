@@ -40,10 +40,15 @@ import {
 import type { PaymentChannel } from '../shared/types.ts';
 import {
   bulkApplicationUpdateSchema,
+  isAcademicCertificateDocType,
+  isAllowedDocType,
   jobPostSchema,
   jobPostUpdateSchema,
   mongoConfigSchema,
+  parseDocumentsJson,
   paymentSchema,
+  sanitizeSkillsList,
+  serializeDocumentsJson,
   step1Schema,
   step2Schema,
   step3Schema,
@@ -1472,7 +1477,10 @@ export function mountStandaloneRouter(app: Express) {
           ? await mongoDb.collection('application_documents').find({ applicationId: existing.id }).toArray()
           : getEphemeralStore().documents.filter((d) => d.applicationId === existing.id);
         const uploaded = new Set(docs.map((d) => d.docType));
-        const missing = ['photo', 'signature', 'certificate', 'cv'].filter((t) => !uploaded.has(t));
+        const missing = ['photo', 'signature', 'cv'].filter((t) => !uploaded.has(t));
+        if (!docs.some((d) => isAcademicCertificateDocType(String(d.docType || '')))) {
+          missing.push('certificate');
+        }
         const hasLegacyNid = uploaded.has('nid');
         if (!hasLegacyNid) {
           if (!uploaded.has('nid_front')) missing.push('nid_front');
@@ -1481,6 +1489,19 @@ export function mountStandaloneRouter(app: Express) {
         if (missing.length > 0) {
           return res.status(400).json({ error: `Please upload all required documents: ${missing.join(', ')}` });
         }
+        const parsedDocsMeta = parseDocumentsJson(existing.documentsJson);
+        const nextSkills = Array.isArray(req.body?.skills)
+          ? sanitizeSkillsList(req.body.skills)
+          : parsedDocsMeta.skills;
+        const summaryMap: Record<string, { fileName: string; mimeType: string; fileSize: number }> = {};
+        for (const d of docs) {
+          summaryMap[d.docType] = {
+            fileName: d.fileName,
+            mimeType: d.mimeType,
+            fileSize: d.fileSize,
+          };
+        }
+        updateFields.documentsJson = serializeDocumentsJson(summaryMap, nextSkills);
         updateFields.currentStep = 5;
         updateFields.maxStepReached = Math.max(existing.maxStepReached, 5);
       } else {
@@ -1504,12 +1525,44 @@ export function mountStandaloneRouter(app: Express) {
   app.put('/api/applications/:draftToken/step/:stepNum', saveStepHandler);
   app.patch('/api/applications/:draftToken/step/:stepNum', saveStepHandler);
 
+  app.put('/api/applications/:draftToken/skills', async (req, res) => {
+    try {
+      const { mongoDb } = await getCtx();
+      const token = String(req.params.draftToken || '').trim();
+      const appRow = mongoDb
+        ? await mongoDb.collection('applications').findOne({ draftToken: token })
+        : getEphemeralStore().applications.find((a) => a.draftToken === token);
+      if (!appRow) return res.status(404).json({ error: 'Draft not found.' });
+      if (appRow.status === 'submitted_pending' || appRow.status === 'verified') {
+        return res.status(400).json({ error: 'Cannot modify skills after submission.' });
+      }
+      const skills = sanitizeSkillsList(req.body?.skills);
+      const { summaries } = parseDocumentsJson(appRow.documentsJson);
+      const nextDocumentsJson = serializeDocumentsJson(summaries, skills);
+      const now = new Date().toISOString();
+      if (mongoDb) {
+        await mongoDb.collection('applications').updateOne(
+          { id: appRow.id },
+          { $set: { documentsJson: nextDocumentsJson, lastActivityAt: now, updatedAt: now } }
+        );
+      } else {
+        appRow.documentsJson = nextDocumentsJson;
+        appRow.lastActivityAt = now;
+        appRow.updatedAt = now;
+      }
+      await runStandaloneAutoMirror(mongoDb, appRow.tenantId);
+      res.json({ skills, application: { ...appRow, documentsJson: nextDocumentsJson } });
+    } catch {
+      res.status(500).json({ error: 'Failed to save skills.' });
+    }
+  });
+
   app.post('/api/applications/:draftToken/documents', async (req, res) => {
     try {
       const { mongoDb } = await getCtx();
       const token = String(req.params.draftToken || '').trim();
       const { docType, fileName, mimeType, base64Data } = req.body || {};
-      if (!['photo', 'signature', 'nid', 'nid_front', 'nid_back', 'certificate', 'cv'].includes(docType)) {
+      if (!isAllowedDocType(docType)) {
         return res.status(400).json({ error: 'Invalid document type.' });
       }
       const normalizedMime =
@@ -1527,6 +1580,9 @@ export function mountStandaloneRouter(app: Express) {
         ? await mongoDb.collection('applications').findOne({ draftToken: token })
         : getEphemeralStore().applications.find((a) => a.draftToken === token);
       if (!appRow) return res.status(404).json({ error: 'Draft not found.' });
+      if (appRow.status === 'submitted_pending' || appRow.status === 'verified') {
+        return res.status(400).json({ error: 'Cannot modify documents after submission.' });
+      }
 
       const cleanBase64 = String(base64Data || '').replace(/^data:[^;]+;base64,/, '');
       const encrypted = encryptDocumentPayload(cleanBase64);
@@ -1542,13 +1598,33 @@ export function mountStandaloneRouter(app: Express) {
         createdAt: new Date().toISOString(),
       };
 
+      const existingSkills = parseDocumentsJson(appRow.documentsJson).skills;
+      const now = new Date().toISOString();
+
       if (mongoDb) {
         await mongoDb.collection('application_documents').deleteMany({ applicationId: appRow.id, docType });
         await mongoDb.collection('application_documents').insertOne(record);
+        const allDocs = await mongoDb.collection('application_documents').find({ applicationId: appRow.id }).toArray();
+        const summaryMap: Record<string, { fileName: string; mimeType: string; fileSize: number }> = {};
+        for (const d of allDocs) {
+          summaryMap[d.docType] = { fileName: d.fileName, mimeType: d.mimeType, fileSize: d.fileSize };
+        }
+        await mongoDb.collection('applications').updateOne(
+          { id: appRow.id },
+          { $set: { documentsJson: serializeDocumentsJson(summaryMap, existingSkills), lastActivityAt: now, updatedAt: now } }
+        );
       } else {
         const s = getEphemeralStore();
         s.documents = s.documents.filter((d) => !(d.applicationId === appRow.id && d.docType === docType));
         s.documents.push(record);
+        const allDocs = s.documents.filter((d) => d.applicationId === appRow.id);
+        const summaryMap: Record<string, { fileName: string; mimeType: string; fileSize: number }> = {};
+        for (const d of allDocs) {
+          summaryMap[d.docType] = { fileName: d.fileName, mimeType: d.mimeType, fileSize: d.fileSize };
+        }
+        appRow.documentsJson = serializeDocumentsJson(summaryMap, existingSkills);
+        appRow.lastActivityAt = now;
+        appRow.updatedAt = now;
       }
 
       await runStandaloneAutoMirror(mongoDb, appRow.tenantId);
@@ -1577,13 +1653,34 @@ export function mountStandaloneRouter(app: Express) {
         ? await mongoDb.collection('applications').findOne({ draftToken: token })
         : getEphemeralStore().applications.find((a) => a.draftToken === token);
       if (!appRow) return res.status(404).json({ error: 'Draft not found.' });
+      if (appRow.status === 'submitted_pending' || appRow.status === 'verified') {
+        return res.status(400).json({ error: 'Cannot modify documents after submission.' });
+      }
+      const existingSkills = parseDocumentsJson(appRow.documentsJson).skills;
+      const now = new Date().toISOString();
       if (mongoDb) {
         await mongoDb.collection('application_documents').deleteMany({ applicationId: appRow.id, docType });
+        const remainingDocs = await mongoDb.collection('application_documents').find({ applicationId: appRow.id }).toArray();
+        const summaryMap: Record<string, { fileName: string; mimeType: string; fileSize: number }> = {};
+        for (const d of remainingDocs) {
+          summaryMap[d.docType] = { fileName: d.fileName, mimeType: d.mimeType, fileSize: d.fileSize };
+        }
+        await mongoDb.collection('applications').updateOne(
+          { id: appRow.id },
+          { $set: { documentsJson: serializeDocumentsJson(summaryMap, existingSkills), lastActivityAt: now, updatedAt: now } }
+        );
       } else {
         const s = getEphemeralStore();
         s.documents = s.documents.filter((d) => !(d.applicationId === appRow.id && d.docType === docType));
-        await persistEphemeralSnapshot();
+        const summaryMap: Record<string, { fileName: string; mimeType: string; fileSize: number }> = {};
+        for (const d of s.documents.filter((x) => x.applicationId === appRow.id)) {
+          summaryMap[d.docType] = { fileName: d.fileName, mimeType: d.mimeType, fileSize: d.fileSize };
+        }
+        appRow.documentsJson = serializeDocumentsJson(summaryMap, existingSkills);
+        appRow.lastActivityAt = now;
+        appRow.updatedAt = now;
       }
+      await runStandaloneAutoMirror(mongoDb, appRow.tenantId);
       res.json({ ok: true });
     } catch {
       res.status(500).json({ error: 'Failed to delete document.' });

@@ -1,14 +1,39 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { Suspense, lazy, useCallback, useEffect, useState } from 'react';
 import { X } from 'lucide-react';
-import { AdminConsole } from './components/AdminConsole';
-import { ApplicationWizard } from './components/ApplicationWizard';
 import { PublicPortal } from './components/PublicPortal';
-import { SecretAuthModal } from './components/SecretAuthModals';
-import { StatusCheck } from './components/StatusCheck';
-import { SuccessScreen } from './components/SuccessScreen';
-import { SuperAdminConsole } from './components/SuperAdminConsole';
 import { copy } from './shared/i18n';
 import type { JobPost, Lang, Tenant } from './shared/types';
+
+const AdminConsole = lazy(() =>
+  import('./components/AdminConsole').then((m) => ({ default: m.AdminConsole }))
+);
+const ApplicationWizard = lazy(() =>
+  import('./components/ApplicationWizard').then((m) => ({ default: m.ApplicationWizard }))
+);
+const SecretAuthModal = lazy(() =>
+  import('./components/SecretAuthModals').then((m) => ({ default: m.SecretAuthModal }))
+);
+const StatusCheck = lazy(() =>
+  import('./components/StatusCheck').then((m) => ({ default: m.StatusCheck }))
+);
+const SuccessScreen = lazy(() =>
+  import('./components/SuccessScreen').then((m) => ({ default: m.SuccessScreen }))
+);
+const SuperAdminConsole = lazy(() =>
+  import('./components/SuperAdminConsole').then((m) => ({ default: m.SuperAdminConsole }))
+);
+
+function RouteLoadingFallback() {
+  return (
+    <div className="mx-auto max-w-[1100px] px-4 py-10 sm:px-6">
+      <div className="card-surface animate-pulse space-y-4 p-8">
+        <div className="h-5 w-1/3 rounded bg-[var(--surface-subtle)]" />
+        <div className="h-12 w-full rounded bg-[var(--surface-subtle)]" />
+        <div className="h-12 w-2/3 rounded bg-[var(--surface-subtle)]" />
+      </div>
+    </div>
+  );
+}
 
 type RouteState =
   | { view: 'portal' }
@@ -257,6 +282,10 @@ export default function App() {
             <img
               src={activeTenant?.logoUrl || '/assets/aistudio/AB_Bank_logo_5403eb8a.png'}
               alt={activeTenant ? (lang === 'bn' ? activeTenant.nameBn : activeTenant.nameEn) : 'AB Bank PLC'}
+              width={32}
+              height={32}
+              decoding="async"
+              fetchPriority="high"
               className="h-8 w-8 rounded-lg border border-[var(--border-hairline)] bg-white object-contain p-0.5"
             />
             <span>
@@ -401,94 +430,104 @@ export default function App() {
             />
           )}
 
-          {route.view === 'apply' && activeTenant && (
-            <ApplicationWizard
-              lang={lang}
-              tenant={activeTenant}
-              jobs={jobs}
-              initialDraftToken={route.draftToken}
-              initialJobPostId={route.jobPostId}
-              onCancelToPortal={clearHashAndGoHome}
-              onSubmittedSuccess={(successToken) =>
-                navigate(`/j/${activeTenant.slug}/success/${successToken}`)
-              }
-            />
-          )}
+          {route.view !== 'portal' && (
+            <Suspense fallback={<RouteLoadingFallback />}>
+              {route.view === 'apply' && activeTenant && (
+                <div className="animate-fade-slide-up">
+                  <ApplicationWizard
+                    lang={lang}
+                    tenant={activeTenant}
+                    jobs={jobs}
+                    initialDraftToken={route.draftToken}
+                    initialJobPostId={route.jobPostId}
+                    onCancelToPortal={clearHashAndGoHome}
+                    onSubmittedSuccess={(successToken) =>
+                      navigate(`/j/${activeTenant.slug}/success/${successToken}`)
+                    }
+                  />
+                </div>
+              )}
 
-          {route.view === 'success' && (
-            <SuccessScreen
-              lang={lang}
-              token={route.token}
-              onGoStatusCheck={(code) =>
-                navigate(code ? `/status?id=${encodeURIComponent(code)}` : '/status')
-              }
-              onBackHome={clearHashAndGoHome}
-            />
-          )}
+              {route.view === 'success' && (
+                <div className="animate-fade-slide-up">
+                  <SuccessScreen
+                    lang={lang}
+                    token={route.token}
+                    onGoStatusCheck={(code) =>
+                      navigate(code ? `/status?id=${encodeURIComponent(code)}` : '/status')
+                    }
+                    onBackHome={clearHashAndGoHome}
+                  />
+                </div>
+              )}
 
-          {route.view === 'status' && (
-            <StatusCheck lang={lang} initialId={route.queryId} />
-          )}
+              {route.view === 'status' && (
+                <div className="animate-fade-slide-up">
+                  <StatusCheck lang={lang} initialId={route.queryId} />
+                </div>
+              )}
 
-          {route.view === 'admin' && (clientAuth || superAuth) && activeTenant && (() => {
-            const activeAdminSession =
-              superFocusTenantId !== null && superAuth ? superAuth : clientAuth || superAuth!;
-            return (
-              <AdminConsole
-                lang={lang}
-                token={activeAdminSession.token}
-                adminUser={activeAdminSession.user}
-                initialTenants={[activeTenant]}
-                initialSelectedTenantId={superFocusTenantId || undefined}
-                onBackToSuperAdmin={
-                  superAuth && superFocusTenantId !== null
-                    ? () => {
+              {route.view === 'admin' && (clientAuth || superAuth) && activeTenant && (() => {
+                const activeAdminSession =
+                  superFocusTenantId !== null && superAuth ? superAuth : clientAuth || superAuth!;
+                return (
+                  <AdminConsole
+                    lang={lang}
+                    token={activeAdminSession.token}
+                    adminUser={activeAdminSession.user}
+                    initialTenants={[activeTenant]}
+                    initialSelectedTenantId={superFocusTenantId || undefined}
+                    onBackToSuperAdmin={
+                      superAuth && superFocusTenantId !== null
+                        ? () => {
+                            setSuperFocusTenantId(null);
+                            setRoute({ view: 'super-admin' });
+                          }
+                        : undefined
+                    }
+                    onTenantsUpdated={loadActivePortal}
+                    onSignOut={() => {
+                      setClientAuth(null);
+                      setSuperFocusTenantId(null);
+                      clearHashAndGoHome();
+                    }}
+                    onSessionExpired={() => {
+                      if (superFocusTenantId !== null && superAuth) {
+                        setSuperAuth(null);
                         setSuperFocusTenantId(null);
-                        setRoute({ view: 'super-admin' });
+                        setAuthModalMode('super_admin');
+                      } else {
+                        setClientAuth(null);
+                        setAuthModalMode('client_admin');
                       }
-                    : undefined
-                }
-                onTenantsUpdated={loadActivePortal}
-                onSignOut={() => {
-                  setClientAuth(null);
-                  setSuperFocusTenantId(null);
-                  clearHashAndGoHome();
-                }}
-                onSessionExpired={() => {
-                  if (superFocusTenantId !== null && superAuth) {
+                    }}
+                  />
+                );
+              })()}
+
+              {route.view === 'super-admin' && superAuth && (
+                <SuperAdminConsole
+                  lang={lang}
+                  token={superAuth.token}
+                  onOpenTenantAdmin={(tenantId) => {
+                    setSuperFocusTenantId(tenantId);
+                    setRoute({ view: 'admin' });
+                  }}
+                  onPreviewPublicPortal={() => clearHashAndGoHome()}
+                  onPublicPortalChanged={loadActivePortal}
+                  onSignOut={() => {
+                    setSuperAuth(null);
+                    setSuperFocusTenantId(null);
+                    clearHashAndGoHome();
+                  }}
+                  onSessionExpired={() => {
                     setSuperAuth(null);
                     setSuperFocusTenantId(null);
                     setAuthModalMode('super_admin');
-                  } else {
-                    setClientAuth(null);
-                    setAuthModalMode('client_admin');
-                  }
-                }}
-              />
-            );
-          })()}
-
-          {route.view === 'super-admin' && superAuth && (
-            <SuperAdminConsole
-              lang={lang}
-              token={superAuth.token}
-              onOpenTenantAdmin={(tenantId) => {
-                setSuperFocusTenantId(tenantId);
-                setRoute({ view: 'admin' });
-              }}
-              onPreviewPublicPortal={() => clearHashAndGoHome()}
-              onPublicPortalChanged={loadActivePortal}
-              onSignOut={() => {
-                setSuperAuth(null);
-                setSuperFocusTenantId(null);
-                clearHashAndGoHome();
-              }}
-              onSessionExpired={() => {
-                setSuperAuth(null);
-                setSuperFocusTenantId(null);
-                setAuthModalMode('super_admin');
-              }}
-            />
+                  }}
+                />
+              )}
+            </Suspense>
           )}
         </>
       )}
@@ -500,7 +539,7 @@ export default function App() {
           role="dialog"
           aria-modal="true"
         >
-          <div className="card-surface max-h-[90vh] w-full max-w-3xl overflow-y-auto p-6">
+          <div className="card-surface animate-modal-in max-h-[90vh] w-full max-w-3xl overflow-y-auto p-6">
             <div className="mb-4 flex items-center justify-between border-b border-[var(--border-hairline)] pb-3">
               <h2 className="text-lg font-bold text-[var(--text-primary)]">{t.checkStatusTitle}</h2>
               <button
@@ -512,34 +551,38 @@ export default function App() {
                 <X className="h-5 w-5" />
               </button>
             </div>
-            <StatusCheck lang={lang} compact />
+            <Suspense fallback={<RouteLoadingFallback />}>
+              <StatusCheck lang={lang} compact />
+            </Suspense>
           </div>
         </div>
       )}
 
       {/* Hidden Client Admin / Super Admin Login Modal */}
       {authModalMode && (
-        <SecretAuthModal
-          lang={lang}
-          mode={authModalMode}
-          onClose={() => {
-            setAuthModalMode(null);
-            if (window.location.hash) {
-              window.history.replaceState({}, '', window.location.pathname);
-            }
-          }}
-          onSuccess={(payload) => {
-            if (authModalMode === 'super_admin') {
-              setSuperAuth({ token: payload.token, user: payload.user });
+        <Suspense fallback={null}>
+          <SecretAuthModal
+            lang={lang}
+            mode={authModalMode}
+            onClose={() => {
               setAuthModalMode(null);
-              setRoute({ view: 'super-admin' });
-            } else {
-              setClientAuth({ token: payload.token, user: payload.user });
-              setAuthModalMode(null);
-              setRoute({ view: 'admin' });
-            }
-          }}
-        />
+              if (window.location.hash) {
+                window.history.replaceState({}, '', window.location.pathname);
+              }
+            }}
+            onSuccess={(payload) => {
+              if (authModalMode === 'super_admin') {
+                setSuperAuth({ token: payload.token, user: payload.user });
+                setAuthModalMode(null);
+                setRoute({ view: 'super-admin' });
+              } else {
+                setClientAuth({ token: payload.token, user: payload.user });
+                setAuthModalMode(null);
+                setRoute({ view: 'admin' });
+              }
+            }}
+          />
+        </Suspense>
       )}
 
       {/* Clean Public Footer (Zero Admin Links) */}
