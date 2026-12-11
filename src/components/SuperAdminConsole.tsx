@@ -779,7 +779,7 @@ export const SuperAdminConsole: React.FC<SuperAdminConsoleProps> = ({
             <span>
               {mongoStatus?.configured && mongoStatus.status === 'connected'
                 ? mongoStatus.persistent === false
-                  ? 'MongoDB Session (Set Env)'
+                  ? 'MongoDB Session Only'
                   : 'MongoDB Connected'
                 : 'Connect MongoDB'}
             </span>

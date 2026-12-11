@@ -404,12 +404,14 @@ export const MongoConnectDialog: React.FC<MongoConnectDialogProps> = ({
                   {statusData.persistent === false ? (
                     <span className="inline-flex items-center gap-1 rounded bg-amber-500/15 px-2 py-0.5 text-[10px] font-bold text-amber-700">
                       <AlertTriangle className="h-3 w-3" />
-                      {isBn ? 'অস্থায়ী সেশন মেমোরি (Netlify Env প্রয়োজন)' : 'Session RAM — Add Netlify Env Var'}
+                      {isBn ? 'অস্থায়ী সেশন মেমোরি' : 'Session RAM Mode'}
                     </span>
                   ) : (
                     <span className="inline-flex items-center gap-1 rounded bg-[#00684A]/15 px-2 py-0.5 text-[10px] font-bold text-[#00684A]">
                       <ShieldCheck className="h-3 w-3" />
-                      {isBn ? 'স্থায়ী ডাটাবেস সক্রিয়' : 'Permanent DB Active'}
+                      {isBn
+                        ? 'স্থায়ী অটো-কানেক্ট সক্রিয় (রিস্টার্টে রিসেট হবে না)'
+                        : 'Permanent Auto-Reconnect Active'}
                     </span>
                   )}
                 </div>
@@ -730,8 +732,8 @@ export const MongoConnectDialog: React.FC<MongoConnectDialogProps> = ({
                   </p>
                   <p className="mt-1 leading-relaxed">
                     {isBn
-                      ? 'Cluster-এর "Connect" → "Drivers (Node.js)" থেকে mongodb+srv:// লিংকটি কপি করে <password> এর জায়গায় আপনার পাসওয়ার্ড বসিয়ে বামের বক্সে দিন।'
-                      : 'Click Connect → Drivers (Node.js), copy the mongodb+srv:// string, replace <password>, paste on the left, then click Test & Save.'}
+                      ? 'Cluster-এর "Connect" → "Drivers (Node.js)" থেকে mongodb+srv:// লিংকটি কপি করে <password> এর জায়গায় আপনার পাসওয়ার্ড বসিয়ে বামের বক্সে দিন। একবার Save & Connect করলে Netlify Free প্ল্যানেও Environment Variable ছাড়াই সংযোগটি স্থায়ীভাবে সেভ থাকবে।'
+                      : 'Click Connect → Drivers (Node.js), copy the mongodb+srv:// string, replace <password>, paste on the left, then click Test & Save. Once saved, it persists automatically even on Netlify Free without needing paid Environment Variables.'}
                   </p>
                 </li>
               </ol>

@@ -28,7 +28,12 @@ function deriveDeploymentKey(purpose: 'hmac' | 'doc'): Buffer | null {
     .map((v) => v.trim());
 
   if (seedParts.length === 0) {
-    return null;
+    const blobSeed = (globalThis as any).__netlifyBlobSessionSeed;
+    if (typeof blobSeed === 'string' && blobSeed.length >= 16) {
+      seedParts.push(blobSeed);
+    } else {
+      return null;
+    }
   }
 
   const salt = Buffer.from(

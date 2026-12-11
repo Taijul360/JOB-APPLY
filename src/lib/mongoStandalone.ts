@@ -23,6 +23,14 @@ import {
   validateMongoUri,
 } from './mongoUtils.ts';
 import {
+  clearPersistedMongoConfigFromBlobs,
+  isNetlifyBlobsAvailable,
+  loadPersistedMongoConfigFromBlobs,
+  loadPortalStateFromBlobs,
+  savePersistedMongoConfigToBlobs,
+  savePortalStateToBlobs,
+} from './netlifyBlobsPersistence.ts';
+import {
   type StandaloneAuthRequest as AuthRequest,
   requireAdmin,
   requireAuth,
@@ -51,6 +59,8 @@ declare global {
   var _standaloneMongoUri: string | undefined;
   var _runtimeUiMongoUri: string | undefined;
   var _runtimeUiMongoDbName: string | undefined;
+  var _standaloneBlobsHydrated: boolean | undefined;
+  var _standaloneBlobsHydratePromise: Promise<void> | undefined;
   var _ephemeralStore:
     | {
         tenants: any[];
@@ -61,6 +71,7 @@ declare global {
         mongoIntegrations: any[];
         superPasswordHash: string;
         seeded: boolean;
+        seedVersion?: number;
       }
     | undefined;
 }
@@ -118,7 +129,10 @@ async function getMongoDb(): Promise<Db | null> {
 }
 
 function buildInitialSeedData() {
+  const future10 = new Date(Date.now() + 10 * 86400000).toISOString().slice(0, 10);
+  const future18 = new Date(Date.now() + 18 * 86400000).toISOString().slice(0, 10);
   const future21 = new Date(Date.now() + 21 * 86400000).toISOString().slice(0, 10);
+  const future25 = new Date(Date.now() + 25 * 86400000).toISOString().slice(0, 10);
   const future30 = new Date(Date.now() + 30 * 86400000).toISOString().slice(0, 10);
   const superPassword = process.env.SUPER_ADMIN_PASSWORD || 'super123';
 
@@ -135,18 +149,18 @@ function buildInitialSeedData() {
       coverImageUrl: '/assets/aistudio/AB-Bank-Photo-.-1-768x512_360655f5.jpg',
       faviconUrl: '/assets/aistudio/AB_Bank_logo_5403eb8a.png',
       primaryColor: '#D9232E',
-      navyColor: '#0B1F3A',
+      navyColor: '#10101e',
       helplinePhone: '+880 9612-004500',
       helplineEmail: 'careers@abbl.com',
       address: 'The Glass House, 38 Gulshan Avenue, Dhaka-1212',
       idPrefix: 'BJ',
-      feeAmount: 500,
+      feeAmount: 1575,
       deadlineDays: 21,
       contactWindowBn: 'আবেদন শেষের ১৫ কার্যদিবসের মধ্যে SMS ও ইমেইলে লিখিত পরীক্ষার প্রবেশপত্র জানানো হবে',
       contactWindowEn: 'Written exam admit card updates will be sent via SMS & email within 15 working days after deadline',
-      retentionNoticeBn: 'আপনার NID, পাসপোর্ট ছবি, স্বাক্ষর ও সনদপত্রসমূহ AES-256 এনক্রিপ্টেড ভল্টে সংরক্ষিত থাকে।',
-      retentionNoticeEn: 'Your NID, portrait photo, signature, and certificates are stored in AES-256 encrypted storage.',
-      appSequence: 422,
+      retentionNoticeBn: 'আপনার NID, পাসপোর্ট ছবি ও সনদপত্রসমূহ AES-256 এনক্রিপ্টেড ভল্টে সংরক্ষিত থাকে এবং নিয়োগ প্রক্রিয়া শেষে ৯০ দিন পর স্বয়ংক্রিয়ভাবে মুছে ফেলা হয়।',
+      retentionNoticeEn: 'Your NID, portrait photo, and certificates are stored in AES-256 encrypted storage and automatically purged 90 days after recruitment closure.',
+      appSequence: 424,
       isActivePublic: true,
       subscriptionStatus: 'Active',
       subscriptionExpiry: '2027-12-31',
@@ -158,9 +172,9 @@ function buildInitialSeedData() {
           method: 'bKash',
           accountNumber: '01711-004500',
           accountType: 'Merchant (Payment)',
-          badgeColor: '#E2136E',
+          badgeColor: '#ec227a',
           isActive: true,
-          instructionsBn: 'বিকাশ অ্যাপের Payment অপশন থেকে ০১৭১১-০০৪৫০০ নম্বরে ফি পাঠান।',
+          instructionsBn: 'বিকাশ অ্যাপের Payment অপশন থেকে ০১৭১১-০০৪৫০০ নম্বরে ফি পাঠান এবং রেফারেন্সে আপনার মোবাইল নম্বর লিখুন।',
           instructionsEn: 'Send fee via bKash Payment to 01711-004500 using your mobile number as reference.',
         },
         {
@@ -168,10 +182,40 @@ function buildInitialSeedData() {
           method: 'Nagad',
           accountNumber: '01811-004500',
           accountType: 'Merchant (Payment)',
-          badgeColor: '#F26522',
+          badgeColor: '#fd1229',
           isActive: true,
           instructionsBn: 'নগদ অ্যাপের Merchant Pay অপশন থেকে ফি পরিশোধ করে TrxID সংরক্ষণ করুন।',
           instructionsEn: 'Pay via Nagad Merchant Pay to 01811-004500 and save the TrxID.',
+        },
+        {
+          id: 'gw-bank',
+          method: 'Bank',
+          accountNumber: 'A/C 104-110-0089421 (Motijheel Br.)',
+          accountType: 'BEFTN / NPSB Transfer',
+          badgeColor: '#16ca55',
+          isActive: true,
+          instructionsBn: 'এবি ব্যাংক পিএলসি মতিঝিল কর্পোরেট শাখায় ফি ট্রান্সফার করে ট্রানজেকশন রেফারেন্স নম্বর দিন।',
+          instructionsEn: 'Transfer fee to Motijheel Corporate Branch A/C and enter the BEFTN/NPSB reference ID.',
+        },
+        {
+          id: 'gw-rocket',
+          method: 'Rocket',
+          accountNumber: '01700-000000',
+          accountType: 'Merchant (Payment)',
+          badgeColor: '#8C3494',
+          isActive: true,
+          instructionsBn: 'ফি পরিশোধ করে TrxID সংরক্ষণ করুন।',
+          instructionsEn: 'Pay application fee and save the Transaction ID.',
+        },
+        {
+          id: 'gw-ab-direct',
+          method: 'AB DIRECT PAY',
+          accountNumber: '1361119801324',
+          accountType: 'Merchant (Payment)',
+          badgeColor: '#ff0000',
+          isActive: true,
+          instructionsBn: 'ফি পরিশোধ করে TrxID সংরক্ষণ করুন।',
+          instructionsEn: 'Pay application fee and save the Transaction ID.',
         },
       ]),
       customFieldsJson: JSON.stringify({
@@ -182,6 +226,12 @@ function buildInitialSeedData() {
         requireExperience: false,
         poweredByEnabled: true,
         poweredByText: 'Powered by AB Bank',
+        jobStatuses: {
+          '1': 'active',
+          '2': 'active',
+          '3': 'active',
+          '5': 'active',
+        },
       }),
       createdAt: new Date().toISOString(),
     },
@@ -191,8 +241,8 @@ function buildInitialSeedData() {
       subdomain: 'careers.padmamercantile.com.bd',
       nameBn: 'পদ্মা মার্কেন্টাইল ব্যাংক পিএলসি',
       nameEn: 'Padma Mercantile Bank PLC',
-      taglineBn: 'রিটেইল, ডিজিটাল ব্যাংকিং ও কর্পোরেট শাখায় ক্যারিয়ার গড়ুন',
-      taglineEn: 'Corporate, SME & Digital Banking Talent Hub',
+      taglineBn: 'ডিজিটাল রিটেইল ও কর্পোরেট ব্যাংকিংয়ে ক্যারিয়ার গড়ুন',
+      taglineEn: 'Corporate & Digital Banking Recruitment Hub',
       logoUrl: '/src/assets/images/bank_logo_padma_1796766579317.jpg',
       coverImageUrl: '/assets/aistudio/AB-Bank-Photo-.-1-768x512_360655f5.jpg',
       faviconUrl: '/src/assets/images/bank_logo_padma_1796766579317.jpg',
@@ -200,18 +250,18 @@ function buildInitialSeedData() {
       navyColor: '#0B1F3A',
       helplinePhone: '+880 9617-016205',
       helplineEmail: 'hr@padmamercantile.com.bd',
-      address: 'Karwan Bazar C/A, Dhaka-1215',
+      address: 'Motijheel C/A, Dhaka-1000',
       idPrefix: 'PM',
       feeAmount: 600,
       deadlineDays: 30,
-      contactWindowBn: 'আবেদন যাচাই শেষে ২০ কার্যদিবসের মধ্যে যোগাযোগ করা হবে',
-      contactWindowEn: 'Shortlisted candidates will be contacted within 20 working days',
+      contactWindowBn: 'আবেদন যাচাই শেষে ২০ কার্যদিবসের মধ্যে শর্টলিস্টেড প্রার্থীদের সাথে যোগাযোগ করা হবে',
+      contactWindowEn: 'Shortlisted candidates will be contacted within 20 working days following verification',
       retentionNoticeBn: 'আবেদনকারীর সকল ব্যক্তিগত নথি এনক্রিপ্টেড সার্ভার স্টোরেজে সুরক্ষিত থাকে।',
-      retentionNoticeEn: 'All applicant identity documents remain encrypted at rest.',
+      retentionNoticeEn: 'All applicant identity documents remain encrypted at rest under strict access controls.',
       appSequence: 118,
       isActivePublic: false,
       subscriptionStatus: 'Active',
-      subscriptionExpiry: '2027-08-31',
+      subscriptionExpiry: '2027-12-31',
       adminUsername: 'padma',
       adminPasswordHash: hashPassword('bank123'),
       paymentConfigJson: JSON.stringify([
@@ -222,8 +272,18 @@ function buildInitialSeedData() {
           accountType: 'Merchant (Payment)',
           badgeColor: '#E2136E',
           isActive: true,
-          instructionsBn: 'বিকাশ পেমেন্টের মাধ্যমে ফি পরিশোধ করে TrxID লিখুন।',
-          instructionsEn: 'Complete payment via bKash Merchant and provide your TrxID.',
+          instructionsBn: 'বিকাশ পেমেন্টের মাধ্যমে ফি পরিশোধ করে ১০ ডিজিটের TrxID লিখুন।',
+          instructionsEn: 'Complete payment via bKash Merchant and provide your 10-character TrxID.',
+        },
+        {
+          id: 'gw-nagad',
+          method: 'Nagad',
+          accountNumber: '01611-228800',
+          accountType: 'Merchant (Payment)',
+          badgeColor: '#F26522',
+          isActive: true,
+          instructionsBn: 'নগদ মার্চেন্ট পেমেন্টে ৬০০ টাকা পরিশোধ করুন।',
+          instructionsEn: 'Pay BDT 600 via Nagad Merchant Pay.',
         },
       ]),
       customFieldsJson: JSON.stringify({
@@ -232,6 +292,8 @@ function buildInitialSeedData() {
         requireAddress: true,
         showExpectedSalary: true,
         requireExperience: true,
+        poweredByEnabled: true,
+        poweredByText: 'Powered by Padma Mercantile Bank PLC',
       }),
       createdAt: new Date().toISOString(),
     },
@@ -241,21 +303,25 @@ function buildInitialSeedData() {
     {
       id: 1,
       tenantId: 1,
-      code: 'BJ-2026-01',
-      titleBn: 'প্রবেশনারি অফিসার (PO)',
-      titleEn: 'Probationary Officer (PO)',
-      departmentBn: 'কর্পোরেট ও রিটেইল ব্যাংকিং',
-      departmentEn: 'Corporate & Retail Banking',
-      circularSummaryBn: 'দেশব্যাপী শাখা ও প্রধান কার্যালয়ে নেতৃত্বদানে সক্ষম স্নাতকোত্তর প্রার্থীদের জন্য নিয়োগ বিজ্ঞপ্তি।',
-      circularSummaryEn: 'Fast-track management cadre recruitment for branch operations and corporate banking.',
-      educationReqBn: 'যেকোনো স্বীকৃত বিশ্ববিদ্যালয় থেকে স্নাতকোত্তর (সিজিপিএ কমপক্ষে ৩.০০)',
-      educationReqEn: 'Masters degree from any recognized university (Minimum CGPA 3.00)',
-      experienceReqBn: 'অভিজ্ঞতা বাধ্যতামূলক নয় (ফ্রেশাররাও আবেদন করতে পারবেন)',
-      experienceReqEn: 'No prior experience mandatory; fresh graduates encouraged',
-      ageLimitBn: 'সর্বোচ্চ ৩০ বছর',
-      ageLimitEn: 'Maximum 30 years',
-      salaryRangeBn: 'মাসিক ৫৫,০০০ – ৬৮,০০০ টাকা',
-      salaryRangeEn: 'BDT 55,000 – 68,000 / month',
+      code: 'MTO-2026-01',
+      titleBn: 'ম্যানেজমেন্ট ট্রেইনি অফিসার (MTO)',
+      titleEn: 'Management Trainee Officer (MTO)',
+      departmentBn: 'জেনারেল ও কর্পোরেট ব্যাংকিং',
+      departmentEn: 'General & Corporate Banking',
+      circularSummaryBn:
+        'সারা দেশের প্রধান শাখাসমূহে নেতৃত্বগুণসম্পন্ন তরুণ স্নাতকদের জন্য ফ্ল্যাগশিপ ১ বছর মেয়াদী ফাস্ট-ট্র্যাক অফিসার ডেভেলপমেন্ট প্রোগ্রাম।',
+      circularSummaryEn:
+        'Flagship 1-year fast-track leadership development track for high-potential graduates across nationwide corporate & retail branches.',
+      educationReqBn:
+        'যেকোনো স্বীকৃত বিশ্ববিদ্যালয় থেকে ৪ বছর মেয়াদী স্নাতক/স্নাতকোত্তর (ন্যূনতম সিজিপিএ ৩.০০ / ৪.০০)',
+      educationReqEn:
+        '4-year Bachelor or Master degree from a recognized university with minimum CGPA 3.00 / 4.00',
+      experienceReqBn: 'অভিজ্ঞতা বাধ্যতামূলক নয় (ফ্রেশাররা আবেদন করতে পারবেন)',
+      experienceReqEn: 'No prior experience mandatory (Fresh graduates encouraged)',
+      ageLimitBn: 'সর্বোচ্চ ৩০ বছর (৩১ ডিসেম্বর ২০২৬ অনুযায়ী)',
+      ageLimitEn: 'Maximum 30 years as of 31 Dec 2026',
+      salaryRangeBn: 'প্রবেশনকালে ৬০,০০০ টাকা (স্থায়ীকরণের পর ৭৫,০০০+ টাকা)',
+      salaryRangeEn: 'BDT 60,000 during probation (BDT 75,000+ upon confirmation)',
       vacancies: 45,
       deadlineDate: future21,
       isActive: true,
@@ -263,44 +329,96 @@ function buildInitialSeedData() {
     {
       id: 2,
       tenantId: 1,
-      code: 'BJ-2026-02',
-      titleBn: 'ট্রেইনি অ্যাসিস্ট্যান্ট অফিসার (TAO)',
-      titleEn: 'Trainee Assistant Officer (General)',
-      departmentBn: 'জেনারেল ব্যাংকিং ও কাস্টমার সার্ভিস',
-      departmentEn: 'General Banking & Customer Service',
-      circularSummaryBn: 'গ্রাহক সেবা, ক্যাশ ম্যানেজমেন্ট ও ডিজিটাল ব্যাংকিং ডেস্কে দক্ষ অফিসার নিয়োগ।',
-      circularSummaryEn: 'Frontline general banking, teller operations, and digital desk specialists.',
-      educationReqBn: '৪ বছর মেয়াদী স্নাতক / স্নাতকোত্তর ডিগ্রি',
-      educationReqEn: '4-year Bachelors or Masters degree in any discipline',
-      experienceReqBn: 'ফ্রেশাররাও আবেদন করতে পারবেন',
-      experienceReqEn: 'Fresh graduates welcome',
-      ageLimitBn: 'সর্বোচ্চ ৩০ বছর',
-      ageLimitEn: 'Maximum 30 years',
-      salaryRangeBn: 'মাসিক ৩৮,০০০ – ৪৫,০০০ টাকা',
-      salaryRangeEn: 'BDT 38,000 – 45,000 / month',
-      vacancies: 80,
-      deadlineDate: future21,
+      code: 'PO-2026-02',
+      titleBn: 'প্রবেশনারি অফিসার (ক্রেডিট ও এসএমই)',
+      titleEn: 'Probationary Officer (Credit & SME)',
+      departmentBn: 'এসএমই ও কৃষি ঋণ বিভাগ',
+      departmentEn: 'SME & Credit Risk Division',
+      circularSummaryBn:
+        'এসএমই ক্লায়েন্ট পোর্টফোলিও মূল্যায়ন, ঋণ ঝুঁকি বিশ্লেষণ ও আঞ্চলিক শাখা পরিচালনার জন্য প্রবেশনারি অফিসার নিয়োগ।',
+      circularSummaryEn:
+        'Focused on SME portfolio underwriting, credit risk assessment, and regional commercial branch operations.',
+      educationReqBn: 'অর্থনীতি, ফিন্যান্স, অ্যাকাউন্টিং বা ব্যবসায় প্রশাসনে স্নাতক/এমবিএ',
+      educationReqEn: 'BBA/MBA or Honors/Masters in Economics, Finance, or Accounting',
+      experienceReqBn: 'সংশ্লিষ্ট ক্ষেত্রে ০–২ বছরের অভিজ্ঞতা অগ্রাধিকারযোগ্য',
+      experienceReqEn: '0–2 years banking or credit appraisal experience preferred',
+      ageLimitBn: 'সর্বোচ্চ ৩২ বছর',
+      ageLimitEn: 'Maximum 32 years',
+      salaryRangeBn: 'মাসিক ৫০,০০০ – ৫৮,০০০ টাকা',
+      salaryRangeEn: 'BDT 50,000 – 58,000 monthly',
+      vacancies: 60,
+      deadlineDate: future18,
       isActive: true,
     },
     {
       id: 3,
-      tenantId: 2,
-      code: 'PM-2026-01',
-      titleBn: 'সিনিয়র অফিসার (IT ও সাইবার সিকিউরিটি)',
-      titleEn: 'Senior Officer (IT & Cyber Security)',
-      departmentBn: 'ডিজিটাল ব্যাংকিং ও ইনফ্রাস্ট্রাকচার',
-      departmentEn: 'Digital Banking & Infrastructure',
-      circularSummaryBn: 'কোর ব্যাংকিং সিস্টেম ও সিকিউরিটি অপারেশনের জন্য অভিজ্ঞ প্রকৌশলী নিয়োগ।',
-      circularSummaryEn: 'Experienced engineers for core banking infrastructure and security operations.',
-      educationReqBn: 'সিএসই / আইটি বিষয়ে বিএসসি ইঞ্জিনিয়ারিং',
-      educationReqEn: 'B.Sc in CSE / Software Engineering / IT',
-      experienceReqBn: 'সংশ্লিষ্ট ক্ষেত্রে কমপক্ষে ২ বছরের অভিজ্ঞতা',
-      experienceReqEn: 'Minimum 2 years relevant experience',
+      tenantId: 1,
+      code: 'ITSEC-2026-03',
+      titleBn: 'অফিসার — সাইবার সিকিউরিটি ও কোর ব্যাংকিং',
+      titleEn: 'Officer — Cyber Security & Core Banking',
+      departmentBn: 'তথ্যপ্রযুক্তি ও ডিজিটাল নিরাপত্তা',
+      departmentEn: 'Information Technology & InfoSec',
+      circularSummaryBn:
+        'কোর ব্যাংকিং অবকাঠামো, SOC মনিটরিং এবং ISO 27001 কমপ্লায়েন্স পরিচালনার জন্য দক্ষ প্রযুক্তি বিশেষজ্ঞ নিয়োগ।',
+      circularSummaryEn:
+        'Strengthening 24/7 SOC operations, core banking resilience, and Bangladesh Bank ICT compliance.',
+      educationReqBn: 'সিএসই / আইটি / ইইই বিষয়ে বিএসসি ইঞ্জিনিয়ারিং',
+      educationReqEn: 'B.Sc in CSE / IT / Software Engineering / EEE',
+      experienceReqBn: 'ব্যাংক বা ফিনটেক প্রতিষ্ঠানে ন্যূনতম ২ বছরের অভিজ্ঞতা',
+      experienceReqEn: 'Minimum 2 years in banking, fintech, or enterprise SOC',
       ageLimitBn: 'সর্বোচ্চ ৩৪ বছর',
       ageLimitEn: 'Maximum 34 years',
-      salaryRangeBn: 'মাসিক ৬৫,০০০ – ৮৫,০০০ টাকা',
-      salaryRangeEn: 'BDT 65,000 – 85,000 / month',
+      salaryRangeBn: 'মাসিক ৭২,০০০ – ৯০,০০০ টাকা',
+      salaryRangeEn: 'BDT 72,000 – 90,000 monthly',
       vacancies: 12,
+      deadlineDate: future25,
+      isActive: true,
+    },
+    {
+      id: 5,
+      tenantId: 1,
+      code: 'MREO 23 78 98',
+      titleBn: 'এজেন্ট আউটলেট ম্যানেজার',
+      titleEn: 'Agent Outlet Manager',
+      departmentBn: 'এজেন্ট ব্যাংকিং ডির্পাটমেন্ট',
+      departmentEn: 'Agent Banking Department',
+      circularSummaryBn:
+        'এজেন্ট আউটলেট পরিচালনা করা এবং গ্রাহককে ব্যাংকিং সেবা প্রদান করা এবং এজেন্ট আউটলেটের ব্যবসা বর্ধিত করা।',
+      circularSummaryEn:
+        'Managing agent outlets, providing banking services to customers, and growing the business of the agent outlets.',
+      educationReqBn: 'এস এস সি / এইচ এস সি / বি এ / এর সমমান',
+      educationReqEn: 'Equivalent to SSC/HSC/BA',
+      experienceReqBn: 'প্রয়োজন নেই (ফ্রেশাররা আবেদন করতে পারবেন)',
+      experienceReqEn: 'Not needed',
+      ageLimitBn: 'সর্বোচ্চ ৩০ বছর',
+      ageLimitEn: 'Maximum 30 years',
+      salaryRangeBn: 'আলোচনা সাপেক্ষে',
+      salaryRangeEn: 'Negotiable',
+      vacancies: 27,
+      deadlineDate: future10,
+      isActive: true,
+    },
+    {
+      id: 4,
+      tenantId: 2,
+      code: 'PM-RM-2026',
+      titleBn: 'রিলেশনশিপ ম্যানেজার — কর্পোরেট ব্যাংকিং',
+      titleEn: 'Relationship Manager — Corporate Banking',
+      departmentBn: 'কর্পোরেট ও ট্রেজারি',
+      departmentEn: 'Corporate & Treasury',
+      circularSummaryBn:
+        'বৃহৎ শিল্প ও ট্রেড ফাইন্যান্স গ্রাহকদের সাথে দীর্ঘমেয়াদী কৌশলগত ব্যাংকিং সম্পর্ক গড়ে তোলার জন্য অভিজ্ঞ ব্যাংকার নিয়োগ।',
+      circularSummaryEn:
+        'Lead structured trade finance, working capital facilities, and institutional client growth.',
+      educationReqBn: 'এমবিএ / ফিন্যান্স বা ব্যাংকিংয়ে স্নাতকোত্তর',
+      educationReqEn: 'MBA or Master degree in Finance / Banking',
+      experienceReqBn: 'বাণিজ্যিক ব্যাংকে ন্যূনতম ৩ বছরের অভিজ্ঞতা',
+      experienceReqEn: 'Minimum 3 years in corporate/commercial banking',
+      ageLimitBn: 'সর্বোচ্চ ৩৬ বছর',
+      ageLimitEn: 'Maximum 36 years',
+      salaryRangeBn: 'আলোচনা সাপেক্ষে (আকর্ষণীয় প্যাকেজ)',
+      salaryRangeEn: 'Negotiable executive compensation package',
+      vacancies: 15,
       deadlineDate: future30,
       isActive: true,
     },
@@ -364,7 +482,84 @@ function buildInitialSeedData() {
     mongoIntegrations: [] as any[],
     superPasswordHash: hashPassword(superPassword),
     seeded: true,
+    seedVersion: 2,
   };
+}
+
+export async function hydrateStandalonePersistence(): Promise<void> {
+  if (global._standaloneBlobsHydrated) return;
+  if (global._standaloneBlobsHydratePromise) {
+    return global._standaloneBlobsHydratePromise;
+  }
+
+  global._standaloneBlobsHydratePromise = (async () => {
+    try {
+      if (!isNetlifyBlobsAvailable()) {
+        global._standaloneBlobsHydrated = true;
+        return;
+      }
+
+      if (!getEnvMongoUri() && !global._runtimeUiMongoUri) {
+        const savedMongo = await loadPersistedMongoConfigFromBlobs();
+        if (savedMongo?.uri) {
+          global._runtimeUiMongoUri = savedMongo.uri;
+          global._runtimeUiMongoDbName = savedMongo.databaseName || 'banglabank_recruitment';
+        }
+      }
+
+      const savedSnapshot = await loadPortalStateFromBlobs();
+      if (savedSnapshot && Array.isArray(savedSnapshot.tenants) && savedSnapshot.tenants.length > 0) {
+        const freshSeed = buildInitialSeedData();
+        let jobPosts = Array.isArray(savedSnapshot.jobPosts) ? savedSnapshot.jobPosts : freshSeed.jobPosts;
+        // One-time seamless upgrade if an older v1 snapshot only held the old 2 placeholder circulars
+        if ((savedSnapshot.seedVersion ?? 1) < 2) {
+          const hasLegacyPlaceholdersOnly =
+            jobPosts.length <= 3 &&
+            jobPosts.some((j: any) => j.code === 'BJ-2026-01') &&
+            !jobPosts.some((j: any) => j.code === 'MREO 23 78 98');
+          if (hasLegacyPlaceholdersOnly) {
+            jobPosts = freshSeed.jobPosts;
+          }
+        }
+        global._ephemeralStore = {
+          tenants: savedSnapshot.tenants,
+          jobPosts,
+          applications: Array.isArray(savedSnapshot.applications) ? savedSnapshot.applications : [],
+          documents: Array.isArray(savedSnapshot.documents) ? savedSnapshot.documents : [],
+          otps: [],
+          mongoIntegrations: Array.isArray(savedSnapshot.mongoIntegrations)
+            ? savedSnapshot.mongoIntegrations
+            : [],
+          superPasswordHash:
+            savedSnapshot.superPasswordHash || freshSeed.superPasswordHash,
+          seeded: true,
+          seedVersion: 2,
+        };
+      }
+      global._standaloneBlobsHydrated = true;
+    } catch (err) {
+      console.warn('Standalone persistence hydration warning:', err);
+      global._standaloneBlobsHydrated = true;
+    } finally {
+      global._standaloneBlobsHydratePromise = undefined;
+    }
+  })();
+
+  return global._standaloneBlobsHydratePromise;
+}
+
+async function persistEphemeralSnapshot(): Promise<void> {
+  if (!isNetlifyBlobsAvailable()) return;
+  const store = getEphemeralStore();
+  await savePortalStateToBlobs({
+    seedVersion: 2,
+    tenants: store.tenants,
+    jobPosts: store.jobPosts,
+    applications: store.applications,
+    documents: store.documents,
+    mongoIntegrations: store.mongoIntegrations,
+    superPasswordHash: store.superPasswordHash,
+  });
 }
 
 function getEphemeralStore() {
@@ -405,6 +600,28 @@ async function ensureMongoSeeded(mongoDb: Db): Promise<void> {
           },
         }
       );
+
+      // One-time upgrade for databases seeded with only old v1 placeholders (BJ-2026-01/02)
+      const metaCol = mongoDb.collection('app_meta');
+      const seedMeta = await metaCol.findOne({ _id: 'seed_meta' as any });
+      if (!seedMeta || Number((seedMeta as any).version || 1) < 2) {
+        const jobsCol = mongoDb.collection('job_posts');
+        const existingJobs = await jobsCol.find().toArray();
+        const isUntouchedLegacySeed =
+          existingJobs.length <= 3 &&
+          existingJobs.some((j) => j.code === 'BJ-2026-01') &&
+          !existingJobs.some((j) => j.code === 'MREO 23 78 98');
+        if (isUntouchedLegacySeed) {
+          const fresh = buildInitialSeedData();
+          await jobsCol.deleteMany({});
+          await jobsCol.insertMany(fresh.jobPosts);
+        }
+        await metaCol.updateOne(
+          { _id: 'seed_meta' as any },
+          { $set: { version: 2, updatedAt: new Date().toISOString() } },
+          { upsert: true }
+        );
+      }
     }
     return;
   }
@@ -413,6 +630,11 @@ async function ensureMongoSeeded(mongoDb: Db): Promise<void> {
   await tenantsCol.insertMany(seed.tenants);
   await mongoDb.collection('job_posts').insertMany(seed.jobPosts);
   await mongoDb.collection('applications').insertMany(seed.applications);
+  await mongoDb.collection('app_meta').updateOne(
+    { _id: 'seed_meta' as any },
+    { $set: { version: 2, updatedAt: new Date().toISOString() } },
+    { upsert: true }
+  );
   await mongoDb.collection('users').updateOne(
     { uid: 'local-superadmin' },
     {
@@ -517,8 +739,9 @@ function buildStandaloneMongoStatus(
   const envUri = getEnvMongoUri();
   const runtimeUri = !envUri ? global._runtimeUiMongoUri || '' : '';
   const activeFallbackUri = envUri || runtimeUri;
+  const hasBlobs = isNetlifyBlobsAvailable();
   const dbMode = hasActiveMongoDb || Boolean(activeFallbackUri) ? ('mongodb' as const) : ('ephemeral' as const);
-  const persistent = Boolean(envUri);
+  const persistent = Boolean(envUri || hasBlobs);
 
   if (!row) {
     if (activeFallbackUri) {
@@ -587,6 +810,7 @@ function buildStandaloneMongoStatus(
 
 export function mountStandaloneRouter(app: Express) {
   async function getCtx() {
+    await hydrateStandalonePersistence();
     const mongoDb = await getMongoDb().catch(() => null);
     if (mongoDb) {
       await ensureMongoSeeded(mongoDb);
@@ -760,6 +984,9 @@ export function mountStandaloneRouter(app: Express) {
 
   async function runStandaloneAutoMirror(sourceMongoDb: Db | null, tenantId?: number | null) {
     try {
+      if (!sourceMongoDb) {
+        await persistEphemeralSnapshot().catch(() => {});
+      }
       const integrations = sourceMongoDb
         ? await sourceMongoDb.collection('mongo_integrations').find({ autoSync: true, status: 'connected' }).toArray()
         : getEphemeralStore().mongoIntegrations.filter((i) => i.autoSync && i.status === 'connected');
@@ -1016,6 +1243,7 @@ export function mountStandaloneRouter(app: Express) {
         await mongoDb.collection('applications').insertOne(doc);
       } else {
         getEphemeralStore().applications.push(doc);
+        await persistEphemeralSnapshot();
       }
       res.status(201).json({ draftToken, application: doc });
     } catch {
@@ -1163,11 +1391,11 @@ export function mountStandaloneRouter(app: Express) {
         await mongoDb.collection('applications').updateOne({ id: existing.id }, { $set: updateFields });
         const updated = await mongoDb.collection('applications').findOne({ id: existing.id });
         const { _id: _, ...clean } = updated!;
-        void runStandaloneAutoMirror(mongoDb, existing.tenantId);
+        await runStandaloneAutoMirror(mongoDb, existing.tenantId);
         return res.json({ application: clean });
       }
       Object.assign(existing, updateFields);
-      void runStandaloneAutoMirror(mongoDb, existing.tenantId);
+      await runStandaloneAutoMirror(mongoDb, existing.tenantId);
       res.json({ application: existing });
     } catch {
       res.status(500).json({ error: 'Failed to save step.' });
@@ -1223,7 +1451,7 @@ export function mountStandaloneRouter(app: Express) {
         s.documents.push(record);
       }
 
-      void runStandaloneAutoMirror(mongoDb, appRow.tenantId);
+      await runStandaloneAutoMirror(mongoDb, appRow.tenantId);
 
       res.json({
         document: {
@@ -1254,6 +1482,7 @@ export function mountStandaloneRouter(app: Express) {
       } else {
         const s = getEphemeralStore();
         s.documents = s.documents.filter((d) => !(d.applicationId === appRow.id && d.docType === docType));
+        await persistEphemeralSnapshot();
       }
       res.json({ ok: true });
     } catch {
@@ -1301,11 +1530,11 @@ export function mountStandaloneRouter(app: Express) {
         await mongoDb.collection('applications').updateOne({ id: existing.id }, { $set: patch });
         const updated = await mongoDb.collection('applications').findOne({ id: existing.id });
         const { _id: _, ...clean } = updated!;
-        void runStandaloneAutoMirror(mongoDb, existing.tenantId);
+        await runStandaloneAutoMirror(mongoDb, existing.tenantId);
         return res.json({ application: clean });
       }
       Object.assign(existing, patch);
-      void runStandaloneAutoMirror(mongoDb, existing.tenantId);
+      await runStandaloneAutoMirror(mongoDb, existing.tenantId);
       res.json({ application: existing });
     } catch {
       res.status(500).json({ error: 'Payment verification check failed.' });
@@ -1366,7 +1595,7 @@ export function mountStandaloneRouter(app: Express) {
         });
       }
 
-      void runStandaloneAutoMirror(mongoDb, existing.tenantId);
+      await runStandaloneAutoMirror(mongoDb, existing.tenantId);
 
       res.json({ successToken, applicationCode });
     } catch {
@@ -1780,7 +2009,7 @@ export function mountStandaloneRouter(app: Express) {
       s.tenants.push(created);
       s.jobPosts.push(defaultJob);
     }
-    void runStandaloneAutoMirror(mongoDb, created.id);
+    await runStandaloneAutoMirror(mongoDb, created.id);
     res.status(201).json({ tenant: sanitizeTenant(created) });
   });
 
@@ -1831,7 +2060,7 @@ export function mountStandaloneRouter(app: Express) {
       await mongoDb.collection('tenants').updateOne({ id }, { $set: patch });
       const updated = await mongoDb.collection('tenants').findOne({ id });
       if (!updated) return res.status(404).json({ error: 'Organization not found.' });
-      void runStandaloneAutoMirror(mongoDb, id);
+      await runStandaloneAutoMirror(mongoDb, id);
       return res.json({ tenant: sanitizeTenant(updated) });
     }
     const s = getEphemeralStore();
@@ -1839,7 +2068,7 @@ export function mountStandaloneRouter(app: Express) {
     const row = s.tenants.find((t) => t.id === id);
     if (!row) return res.status(404).json({ error: 'Organization not found.' });
     Object.assign(row, patch);
-    void runStandaloneAutoMirror(mongoDb, id);
+    await runStandaloneAutoMirror(mongoDb, id);
     res.json({ tenant: sanitizeTenant(row) });
   });
 
@@ -1851,13 +2080,13 @@ export function mountStandaloneRouter(app: Express) {
     if (mongoDb) {
       await mongoDb.collection('tenants').updateOne({ id }, { $set: parsed.data });
       const updated = await mongoDb.collection('tenants').findOne({ id });
-      void runStandaloneAutoMirror(mongoDb, id);
+      await runStandaloneAutoMirror(mongoDb, id);
       return res.json({ tenant: sanitizeTenant(updated!) });
     }
     const t = getEphemeralStore().tenants.find((x) => x.id === id);
     if (!t) return res.status(404).json({ error: 'Organization not found.' });
     Object.assign(t, parsed.data);
-    void runStandaloneAutoMirror(mongoDb, id);
+    await runStandaloneAutoMirror(mongoDb, id);
     res.json({ tenant: sanitizeTenant(t) });
   });
 
@@ -1870,14 +2099,14 @@ export function mountStandaloneRouter(app: Express) {
         await mongoDb.collection('tenants').updateOne({ id }, { $set: { isActivePublic: true } });
         const t = await mongoDb.collection('tenants').findOne({ id });
         if (!t) return res.status(404).json({ error: 'Organization not found.' });
-        void runStandaloneAutoMirror(mongoDb, id);
+        await runStandaloneAutoMirror(mongoDb, id);
         return res.json({ tenant: sanitizeTenant(t) });
       }
       const s = getEphemeralStore();
       s.tenants.forEach((t) => { t.isActivePublic = t.id === id; });
       const t = s.tenants.find((x) => x.id === id);
       if (!t) return res.status(404).json({ error: 'Organization not found.' });
-      void runStandaloneAutoMirror(mongoDb, id);
+      await runStandaloneAutoMirror(mongoDb, id);
       res.json({ tenant: sanitizeTenant(t) });
     } catch {
       res.status(500).json({ error: 'Failed to switch active portal.' });
@@ -1902,6 +2131,7 @@ export function mountStandaloneRouter(app: Express) {
       const s = getEphemeralStore();
       s.tenants = s.tenants.filter((t) => t.id !== id);
       if (target.isActivePublic && s.tenants[0]) s.tenants[0].isActivePublic = true;
+      await persistEphemeralSnapshot();
     }
     res.json({ ok: true });
   });
@@ -1923,7 +2153,7 @@ export function mountStandaloneRouter(app: Express) {
       getEphemeralStore().jobPosts.push(created);
     }
     await setTenantJobCircularStatus(mongoDb, tenantId, newId, statusChoice);
-    void runStandaloneAutoMirror(mongoDb, tenantId);
+    await runStandaloneAutoMirror(mongoDb, tenantId);
     res.status(201).json({ job: { ...created, circularStatus: statusChoice } });
   });
 
@@ -1950,13 +2180,13 @@ export function mountStandaloneRouter(app: Express) {
       if (resolvedStatus) await setTenantJobCircularStatus(mongoDb, existing.tenantId, id, resolvedStatus);
       const updated = await mongoDb.collection('job_posts').findOne({ id });
       const tenant = (await listTenants(mongoDb)).find((t) => t.id === existing.tenantId);
-      void runStandaloneAutoMirror(mongoDb, existing.tenantId);
+      await runStandaloneAutoMirror(mongoDb, existing.tenantId);
       return res.json({ job: decorateJobWithStatus(updated, tenant) });
     }
     Object.assign(existing, nextPatch);
     if (resolvedStatus) await setTenantJobCircularStatus(null, existing.tenantId, id, resolvedStatus);
     const tenant = getEphemeralStore().tenants.find((t) => t.id === existing.tenantId);
-    void runStandaloneAutoMirror(null, existing.tenantId);
+    await runStandaloneAutoMirror(null, existing.tenantId);
     res.json({ job: decorateJobWithStatus(existing, tenant) });
   });
 
@@ -1972,7 +2202,7 @@ export function mountStandaloneRouter(app: Express) {
       const s = getEphemeralStore();
       s.jobPosts = s.jobPosts.filter((j) => j.id !== id);
     }
-    void runStandaloneAutoMirror(mongoDb, existing.tenantId);
+    await runStandaloneAutoMirror(mongoDb, existing.tenantId);
     res.json({ ok: true });
   });
 
@@ -1991,6 +2221,7 @@ export function mountStandaloneRouter(app: Express) {
       return res.json({ ok: true, tenants: fresh.tenants.map((t) => sanitizeTenant(t)) });
     }
     global._ephemeralStore = fresh;
+    await persistEphemeralSnapshot();
     res.json({ ok: true, tenants: fresh.tenants.map((t) => sanitizeTenant(t)) });
   });
 
@@ -2047,6 +2278,16 @@ export function mountStandaloneRouter(app: Express) {
         });
       }
 
+      await savePersistedMongoConfigToBlobs({
+        uri,
+        maskedUri: maskMongoUri(uri),
+        databaseName: parsed.data.databaseName,
+        collectionPrefix: parsed.data.collectionPrefix,
+        autoSync: parsed.data.autoSync,
+        scope: 'platform',
+        tenantId: null,
+      });
+
       const savedDoc = {
         scope: 'platform',
         tenantId: null,
@@ -2070,6 +2311,7 @@ export function mountStandaloneRouter(app: Express) {
         const s = getEphemeralStore();
         s.mongoIntegrations = s.mongoIntegrations.filter((i) => !(i.scope === 'platform' && i.tenantId === null));
         s.mongoIntegrations.push(savedDoc);
+        await persistEphemeralSnapshot();
       }
       res.json({ integration: buildStandaloneMongoStatus(savedDoc, 'platform', null, Boolean(targetDb)), latencyMs: ping.latencyMs, syncStats });
     } catch (error) {
@@ -2089,6 +2331,15 @@ export function mountStandaloneRouter(app: Express) {
         uri,
         databaseName: dbName,
         collectionPrefix: row?.collectionPrefix || '',
+        tenantId: null,
+      });
+      await savePersistedMongoConfigToBlobs({
+        uri,
+        maskedUri: row?.maskedUri || maskMongoUri(uri),
+        databaseName: dbName,
+        collectionPrefix: row?.collectionPrefix || '',
+        autoSync: row ? Boolean(row.autoSync) : true,
+        scope: 'platform',
         tenantId: null,
       });
       const now = new Date().toISOString();
@@ -2117,6 +2368,7 @@ export function mountStandaloneRouter(app: Express) {
         const s = getEphemeralStore();
         s.mongoIntegrations = s.mongoIntegrations.filter((i) => !(i.scope === 'platform' && i.tenantId === null));
         s.mongoIntegrations.push(savedDoc);
+        await persistEphemeralSnapshot();
       }
       res.json({ syncStats, integration: buildStandaloneMongoStatus(savedDoc, 'platform', null, Boolean(mongoDb)) });
     } catch (error) {
@@ -2128,13 +2380,17 @@ export function mountStandaloneRouter(app: Express) {
     const { mongoDb } = await getCtx();
     global._runtimeUiMongoUri = undefined;
     global._runtimeUiMongoDbName = undefined;
+    global._standaloneMongoUri = undefined;
+    global._standaloneMongoClient = undefined;
+    await clearPersistedMongoConfigFromBlobs();
     if (mongoDb) {
       await mongoDb.collection('mongo_integrations').deleteMany({ scope: 'platform', tenantId: null });
     } else {
       const s = getEphemeralStore();
       s.mongoIntegrations = s.mongoIntegrations.filter((i) => !(i.scope === 'platform' && i.tenantId === null));
+      await persistEphemeralSnapshot();
     }
-    res.json({ integration: buildStandaloneMongoStatus(null, 'platform', null, Boolean(mongoDb)) });
+    res.json({ integration: buildStandaloneMongoStatus(null, 'platform', null, Boolean(getEnvMongoUri())) });
   });
 
   // Client Admin Profile & Core Routes
@@ -2366,7 +2622,7 @@ export function mountStandaloneRouter(app: Express) {
     if (parsed.data.adminNotes) patch.adminNotes = parsed.data.adminNotes;
     if (mongoDb) {
       const r = await mongoDb.collection('applications').updateMany({ id: { $in: parsed.data.ids } }, { $set: patch });
-      void runStandaloneAutoMirror(mongoDb);
+      await runStandaloneAutoMirror(mongoDb);
       return res.json({ updatedCount: r.modifiedCount });
     }
     let count = 0;
@@ -2376,7 +2632,7 @@ export function mountStandaloneRouter(app: Express) {
         count++;
       }
     }
-    void runStandaloneAutoMirror(mongoDb);
+    await runStandaloneAutoMirror(mongoDb);
     res.json({ updatedCount: count });
   });
 
@@ -2432,13 +2688,13 @@ export function mountStandaloneRouter(app: Express) {
     if (mongoDb) {
       await mongoDb.collection('applications').updateOne({ id }, { $set: patch });
       const updated = await mongoDb.collection('applications').findOne({ id });
-      void runStandaloneAutoMirror(mongoDb, updated?.tenantId);
+      await runStandaloneAutoMirror(mongoDb, updated?.tenantId);
       return res.json({ application: updated });
     }
     const row = getEphemeralStore().applications.find((a) => a.id === id);
     if (!row) return res.status(404).json({ error: 'Application not found.' });
     Object.assign(row, patch);
-    void runStandaloneAutoMirror(mongoDb, row.tenantId);
+    await runStandaloneAutoMirror(mongoDb, row.tenantId);
     res.json({ application: row });
   });
 
@@ -2486,13 +2742,13 @@ export function mountStandaloneRouter(app: Express) {
     if (mongoDb) {
       await mongoDb.collection('tenants').updateOne({ id }, { $set: patch });
       const updated = await mongoDb.collection('tenants').findOne({ id });
-      void runStandaloneAutoMirror(mongoDb, id);
+      await runStandaloneAutoMirror(mongoDb, id);
       return res.json({ tenant: sanitizeTenant(updated!) });
     }
     const t = getEphemeralStore().tenants.find((x) => x.id === id);
     if (!t) return res.status(404).json({ error: 'Tenant not found.' });
     Object.assign(t, patch);
-    void runStandaloneAutoMirror(mongoDb, id);
+    await runStandaloneAutoMirror(mongoDb, id);
     res.json({ tenant: sanitizeTenant(t) });
   };
   app.patch('/api/admin/tenants/:id', requireAuth, requireAdmin, updateTenantSettingsHandler);
@@ -2524,7 +2780,7 @@ export function mountStandaloneRouter(app: Express) {
       getEphemeralStore().jobPosts.push(created);
     }
     await setTenantJobCircularStatus(mongoDb, id, newId, statusChoice);
-    void runStandaloneAutoMirror(mongoDb, id);
+    await runStandaloneAutoMirror(mongoDb, id);
     res.status(201).json({ job: { ...created, circularStatus: statusChoice } });
   });
 
@@ -2554,13 +2810,13 @@ export function mountStandaloneRouter(app: Express) {
       if (resolvedStatus) await setTenantJobCircularStatus(mongoDb, existing.tenantId, id, resolvedStatus);
       const updated = await mongoDb.collection('job_posts').findOne({ id });
       const tenant = (await listTenants(mongoDb)).find((t) => t.id === existing.tenantId);
-      void runStandaloneAutoMirror(mongoDb, existing.tenantId);
+      await runStandaloneAutoMirror(mongoDb, existing.tenantId);
       return res.json({ job: decorateJobWithStatus(updated, tenant) });
     }
     Object.assign(existing, nextPatch);
     if (resolvedStatus) await setTenantJobCircularStatus(null, existing.tenantId, id, resolvedStatus);
     const tenant = getEphemeralStore().tenants.find((t) => t.id === existing.tenantId);
-    void runStandaloneAutoMirror(null, existing.tenantId);
+    await runStandaloneAutoMirror(null, existing.tenantId);
     res.json({ job: decorateJobWithStatus(existing, tenant) });
   });
 
@@ -2579,7 +2835,7 @@ export function mountStandaloneRouter(app: Express) {
       const s = getEphemeralStore();
       s.jobPosts = s.jobPosts.filter((j) => j.id !== id);
     }
-    void runStandaloneAutoMirror(mongoDb, existing.tenantId);
+    await runStandaloneAutoMirror(mongoDb, existing.tenantId);
     res.json({ ok: true });
   });
 
@@ -2641,6 +2897,16 @@ export function mountStandaloneRouter(app: Express) {
         });
       }
 
+      await savePersistedMongoConfigToBlobs({
+        uri,
+        maskedUri: maskMongoUri(uri),
+        databaseName: parsed.data.databaseName,
+        collectionPrefix: parsed.data.collectionPrefix,
+        autoSync: parsed.data.autoSync,
+        scope: 'tenant',
+        tenantId,
+      });
+
       const savedDoc = {
         scope: 'tenant',
         tenantId,
@@ -2664,6 +2930,7 @@ export function mountStandaloneRouter(app: Express) {
         const s = getEphemeralStore();
         s.mongoIntegrations = s.mongoIntegrations.filter((i) => !(i.scope === 'tenant' && i.tenantId === tenantId));
         s.mongoIntegrations.push(savedDoc);
+        await persistEphemeralSnapshot();
       }
       res.json({ integration: buildStandaloneMongoStatus(savedDoc, 'tenant', tenantId, Boolean(targetDb)), latencyMs: ping.latencyMs, syncStats });
     } catch (error) {
@@ -2685,6 +2952,15 @@ export function mountStandaloneRouter(app: Express) {
         uri,
         databaseName: dbName,
         collectionPrefix: row?.collectionPrefix || '',
+        tenantId,
+      });
+      await savePersistedMongoConfigToBlobs({
+        uri,
+        maskedUri: row?.maskedUri || maskMongoUri(uri),
+        databaseName: dbName,
+        collectionPrefix: row?.collectionPrefix || '',
+        autoSync: row ? Boolean(row.autoSync) : true,
+        scope: 'tenant',
         tenantId,
       });
       const now = new Date().toISOString();
@@ -2713,6 +2989,7 @@ export function mountStandaloneRouter(app: Express) {
         const s = getEphemeralStore();
         s.mongoIntegrations = s.mongoIntegrations.filter((i) => !(i.scope === 'tenant' && i.tenantId === tenantId));
         s.mongoIntegrations.push(savedDoc);
+        await persistEphemeralSnapshot();
       }
       res.json({ syncStats, integration: buildStandaloneMongoStatus(savedDoc, 'tenant', tenantId, Boolean(mongoDb)) });
     } catch (error) {
@@ -2724,13 +3001,19 @@ export function mountStandaloneRouter(app: Express) {
     const tenantId = resolveScopedTenantIdForMongo(req);
     if (!tenantId) return res.status(403).json({ error: 'Organization scope required or forbidden.' });
     const { mongoDb } = await getCtx();
+    global._runtimeUiMongoUri = undefined;
+    global._runtimeUiMongoDbName = undefined;
+    global._standaloneMongoUri = undefined;
+    global._standaloneMongoClient = undefined;
+    await clearPersistedMongoConfigFromBlobs();
     if (mongoDb) {
       await mongoDb.collection('mongo_integrations').deleteMany({ scope: 'tenant', tenantId });
     } else {
       const s = getEphemeralStore();
       s.mongoIntegrations = s.mongoIntegrations.filter((i) => !(i.scope === 'tenant' && i.tenantId === tenantId));
+      await persistEphemeralSnapshot();
     }
-    res.json({ integration: buildStandaloneMongoStatus(null, 'tenant', tenantId, Boolean(mongoDb)) });
+    res.json({ integration: buildStandaloneMongoStatus(null, 'tenant', tenantId, Boolean(getEnvMongoUri())) });
   });
 
   // Safety catch-all for any unmatched API route in standalone mode so it returns JSON, never HTML

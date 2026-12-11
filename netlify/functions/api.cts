@@ -2,7 +2,16 @@ import express from 'express';
 import serverless from 'serverless-http';
 import { GoogleGenAI, Type } from '@google/genai';
 import { checkRateLimit } from '../../src/lib/crypto.ts';
-import { getEffectiveMongoUri, getEnvMongoUri, mountStandaloneRouter } from '../../src/lib/mongoStandalone.ts';
+import {
+  getEffectiveMongoUri,
+  getEnvMongoUri,
+  hydrateStandalonePersistence,
+  mountStandaloneRouter,
+} from '../../src/lib/mongoStandalone.ts';
+import {
+  initNetlifyBlobsFromLambdaEvent,
+  isNetlifyBlobsAvailable,
+} from '../../src/lib/netlifyBlobsPersistence.ts';
 
 const app = express();
 app.set('trust proxy', true);
@@ -16,15 +25,18 @@ function getClientIp(req: express.Request): string {
   return req.ip || 'unknown';
 }
 
-app.get('/api/health', (_req, res) => {
+app.get('/api/health', async (_req, res) => {
+  await hydrateStandalonePersistence();
   const hasMongoUriEnv = Boolean(getEnvMongoUri());
   const hasAnyMongoUri = Boolean(getEffectiveMongoUri());
+  const blobsActive = isNetlifyBlobsAvailable();
   res.json({
     status: 'ok',
     runtime: 'netlify-serverless',
     dbMode: hasAnyMongoUri ? 'mongodb' : 'ephemeral',
-    persistent: hasMongoUriEnv,
+    persistent: Boolean(hasMongoUriEnv || blobsActive),
     hasMongoUriEnv,
+    blobsActive,
   });
 });
 
@@ -122,6 +134,8 @@ export const handler = async (event: any, context: any) => {
   if (context && typeof context === 'object') {
     context.callbackWaitsForEmptyEventLoop = false;
   }
+  initNetlifyBlobsFromLambdaEvent(event);
+  await hydrateStandalonePersistence();
   if (event && typeof event.path === 'string') {
     event.path = normalizeApiPath(event.path);
   }
