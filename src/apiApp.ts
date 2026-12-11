@@ -52,6 +52,7 @@ import {
   bulkApplicationUpdateSchema,
   isAcademicCertificateDocType,
   isAllowedDocType,
+  isReferenceLetterDocType,
   jobPostSchema,
   jobPostUpdateSchema,
   mongoConfigSchema,
@@ -500,7 +501,7 @@ app.post('/api/applications/start', async (req, res) => {
     }
 
     const draftToken = crypto.randomUUID();
-    const initialStep = validJobId ? 2 : 1;
+    const initialStep = 1;
 
     const [created] = await db
       .insert(applications)
@@ -730,6 +731,9 @@ app.put('/api/applications/:draftToken/step/:stepNum', async (req, res) => {
       }
       if (!docs.some((d) => isAcademicCertificateDocType(d.docType))) {
         missing.push('certificate');
+      }
+      if (!docs.some((d) => isReferenceLetterDocType(d.docType))) {
+        missing.push('reference_letter');
       }
       const hasDualNid = uploadedTypes.has('nid_front') && uploadedTypes.has('nid_back');
       if (!hasDualNid && !uploadedTypes.has('nid')) {
@@ -1160,7 +1164,7 @@ app.post('/api/applications/:draftToken/submit', async (req, res) => {
       return finalized;
     });
 
-    void mirrorApplicationToActiveMongo(result.id);
+    await mirrorApplicationToActiveMongo(result.id);
 
     res.json({
       successToken: result.successToken,
@@ -1546,9 +1550,17 @@ app.get(
         totalActiveJobs: enriched.reduce((sum, t) => sum + (t.activeJobCount || 0), 0),
       };
 
-      const recentGlobalApps = allApps
+      const sortedFeedApps = [...allApps]
         .filter((a) => a.status !== 'draft')
-        .slice(0, 25)
+        .sort((a, b) => {
+          const ta = new Date(a.submittedAt || a.updatedAt || 0).getTime();
+          const tb = new Date(b.submittedAt || b.updatedAt || 0).getTime();
+          if (tb !== ta) return tb - ta;
+          return b.id - a.id;
+        });
+
+      const recentGlobalApps = sortedFeedApps
+        .slice(0, 250)
         .map((a) => {
           const t = tenantMap.get(a.tenantId);
           const j = a.jobPostId ? jobMap.get(a.jobPostId) : null;
@@ -1571,6 +1583,7 @@ app.get(
             feeAmount: t?.feeAmount || 0,
             status: a.status,
             paymentStatus: a.paymentStatus,
+            examSeatPlan: a.examSeatPlan,
             submittedAt: a.submittedAt || a.updatedAt,
           };
         });
@@ -1620,7 +1633,7 @@ app.get(
         gateways = [];
       }
 
-      const recentApps = orgApps.slice(0, 15).map((a) => {
+      const recentApps = orgApps.slice(0, 100).map((a) => {
         const rawNid = a.nid || '';
         const maskedNid =
           rawNid.length > 4 ? `${'*'.repeat(rawNid.length - 4)}${rawNid.slice(-4)}` : rawNid;
@@ -2546,9 +2559,7 @@ app.post('/api/admin/applications/bulk', requireAuth, requireAdmin, async (req: 
       .where(inArray(applications.id, ids))
       .returning({ id: applications.id });
 
-    for (const u of updated) {
-      void mirrorApplicationToActiveMongo(u.id);
-    }
+    await Promise.all(updated.map((u) => mirrorApplicationToActiveMongo(u.id)));
 
     res.json({ updatedCount: updated.length });
   } catch (error) {
@@ -2568,10 +2579,17 @@ app.get('/api/admin/applications/:id', requireAuth, requireAdmin, async (req: Au
       return res.status(403).json({ error: 'Forbidden for this organization.' });
     }
 
-    const docs = await db
-      .select()
-      .from(applicationDocuments)
-      .where(eq(applicationDocuments.applicationId, appRow.id));
+    const [docs, [tenantRow], jobRows] = await Promise.all([
+      db
+        .select()
+        .from(applicationDocuments)
+        .where(eq(applicationDocuments.applicationId, appRow.id)),
+      db.select().from(tenants).where(eq(tenants.id, appRow.tenantId)),
+      appRow.jobPostId
+        ? db.select().from(jobPosts).where(eq(jobPosts.id, appRow.jobPostId))
+        : Promise.resolve([]),
+    ]);
+    const jobRow = jobRows[0] || null;
 
     const decryptedDocs = docs.map((d) => {
       let dataUri = '';
@@ -2591,7 +2609,17 @@ app.get('/api/admin/applications/:id', requireAuth, requireAdmin, async (req: Au
       };
     });
 
-    res.json({ application: appRow, documents: decryptedDocs });
+    res.json({
+      application: {
+        ...appRow,
+        tenantNameEn: tenantRow?.nameEn || '',
+        tenantNameBn: tenantRow?.nameBn || '',
+        jobTitleEn: jobRow?.titleEn || '',
+        jobTitleBn: jobRow?.titleBn || '',
+        jobCode: jobRow?.code || '',
+      },
+      documents: decryptedDocs,
+    });
   } catch (error) {
     console.error('Admin application detail error:', error);
     res.status(500).json({ error: 'Failed to load application detail.' });
@@ -2638,7 +2666,7 @@ app.patch('/api/admin/applications/:id/status', requireAuth, requireAdmin, async
       .where(eq(applications.id, id))
       .returning();
 
-    void mirrorApplicationToActiveMongo(id);
+    await mirrorApplicationToActiveMongo(id);
 
     res.json({ application: updated });
   } catch (error) {

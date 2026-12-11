@@ -16,6 +16,7 @@ import {
   testMongoConnection,
   validateMongoUri,
 } from './mongoUtils.ts';
+import { parseDocumentsJson } from '../shared/validation.ts';
 
 export { formatMongoError, maskMongoUri, sanitizeMongoUriInput, testMongoConnection, validateMongoUri };
 
@@ -160,6 +161,7 @@ function serializeAppForMongo(a: typeof applications.$inferSelect) {
   const rawNid = a.nid || '';
   const maskedNid =
     rawNid.length > 4 ? `${'*'.repeat(rawNid.length - 4)}${rawNid.slice(-4)}` : rawNid;
+  const parsedDocs = parseDocumentsJson(a.documentsJson);
   return {
     id: a.id,
     pgId: a.id,
@@ -182,13 +184,17 @@ function serializeAppForMongo(a: typeof applications.$inferSelect) {
     expectedSalary: a.expectedSalary,
     education: a.educationJson ? safeJsonParse(a.educationJson, []) : [],
     experience: a.experienceJson ? safeJsonParse(a.experienceJson, []) : [],
+    documentsJson: a.documentsJson,
+    skills: parsedDocs.skills,
     paymentMethod: a.paymentMethod,
     senderNumber: a.senderNumber,
     trxId: a.trxId,
     paymentStatus: a.paymentStatus,
     examSeatPlan: a.examSeatPlan,
     adminNotes: a.adminNotes,
+    lastActivityAt: a.lastActivityAt,
     submittedAt: a.submittedAt,
+    createdAt: a.createdAt,
     updatedAt: a.updatedAt,
     syncedAt: new Date(),
   };

@@ -99,12 +99,17 @@ export default function App() {
   const [superAuth, setSuperAuth] = useState<AuthSession | null>(null);
   const [superFocusTenantId, setSuperFocusTenantId] = useState<number | null>(null);
   const [authModalMode, setAuthModalMode] = useState<'client_admin' | 'super_admin' | null>(null);
+  const [applyNonce, setApplyNonce] = useState(0);
 
   const t = copy[lang];
 
   const navigate = useCallback((url: string) => {
     window.history.pushState({}, '', url);
-    setRoute(parseLocation());
+    const nextRoute = parseLocation();
+    if (nextRoute.view === 'apply' && !nextRoute.draftToken) {
+      setApplyNonce((n) => n + 1);
+    }
+    setRoute(nextRoute);
     window.scrollTo({ top: 0, behavior: 'smooth' });
   }, []);
 
@@ -435,6 +440,7 @@ export default function App() {
               {route.view === 'apply' && activeTenant && (
                 <div className="animate-fade-slide-up">
                   <ApplicationWizard
+                    key={`apply-${route.draftToken || `fresh-${applyNonce}`}-${route.jobPostId || 'default'}`}
                     lang={lang}
                     tenant={activeTenant}
                     jobs={jobs}

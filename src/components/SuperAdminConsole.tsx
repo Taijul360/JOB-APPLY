@@ -4,13 +4,17 @@ import {
   AlertTriangle,
   Briefcase,
   Building2,
+  CalendarClock,
   CalendarPlus,
   CheckCircle2,
+  Clock,
   CreditCard,
   Database,
+  Download,
   Edit3,
   ExternalLink,
   Eye,
+  FileText,
   Globe,
   LogOut,
   Plus,
@@ -23,16 +27,28 @@ import {
   Upload,
   Users,
   X,
+  XCircle,
+  ZoomIn,
 } from 'lucide-react';
 import { copy } from '../shared/i18n';
 import type {
+  ApplicationRecord,
   CircularStatus,
+  DocumentMeta,
   JobPost,
   Lang,
   MongoIntegrationStatus,
   PaymentChannel,
   Tenant,
 } from '../shared/types';
+import {
+  type EducationEntry,
+  type ExperienceEntry,
+  isAcademicCertificateDocType,
+  isReferenceLetterDocType,
+  isSkillCertificateDocType,
+  parseDocumentsJson,
+} from '../shared/validation';
 import { MongoConnectDialog } from './MongoConnectDialog';
 
 interface SuperAdminConsoleProps {
@@ -73,6 +89,7 @@ interface GlobalFeedApp {
   feeAmount: number;
   status: string;
   paymentStatus: string;
+  examSeatPlan?: string | null;
   submittedAt: string | null;
 }
 
@@ -226,6 +243,22 @@ export const SuperAdminConsole: React.FC<SuperAdminConsoleProps> = ({
   const [mongoStatus, setMongoStatus] = useState<MongoIntegrationStatus | null>(null);
   const [mongoSyncBusy, setMongoSyncBusy] = useState(false);
 
+  // Applicant Detail & Review Modal (Super Admin)
+  const [detailApp, setDetailApp] = useState<{
+    application: ApplicationRecord;
+    documents: DocumentMeta[];
+  } | null>(null);
+  const [detailLoading, setDetailLoading] = useState(false);
+  const [detailActionBusy, setDetailActionBusy] = useState(false);
+  const [adminNotesInput, setAdminNotesInput] = useState('');
+  const [examSeatPlanInput, setExamSeatPlanInput] = useState('');
+  const [previewDoc, setPreviewDoc] = useState<{
+    label: string;
+    mimeType: string;
+    dataUri: string;
+    fileName: string;
+  } | null>(null);
+
   // Super Admin Circular Modal inside Organization Inspector
   const [orgJobModalOpen, setOrgJobModalOpen] = useState(false);
   const [orgJobTenantId, setOrgJobTenantId] = useState<number | null>(null);
@@ -271,8 +304,8 @@ export const SuperAdminConsole: React.FC<SuperAdminConsoleProps> = ({
     circularStatus: 'active',
   });
 
-  const loadOrgs = useCallback(async () => {
-    setLoading(true);
+  const loadOrgs = useCallback(async (silent = false) => {
+    if (!silent) setLoading(true);
     try {
       const [res, jobsRes, mongoRes] = await Promise.all([
         fetch('/api/super-admin/tenants', {
@@ -285,6 +318,10 @@ export const SuperAdminConsole: React.FC<SuperAdminConsoleProps> = ({
           headers: { Authorization: `Bearer ${token}` },
         }),
       ]);
+      if (res.status === 401) {
+        onSessionExpired?.();
+        return;
+      }
       if (res.ok) {
         const data = await res.json();
         setOrgs(data.tenants || []);
@@ -300,13 +337,22 @@ export const SuperAdminConsole: React.FC<SuperAdminConsoleProps> = ({
         setMongoStatus(mData.integration || null);
       }
     } finally {
-      setLoading(false);
+      if (!silent) setLoading(false);
     }
-  }, [token]);
+  }, [token, onSessionExpired]);
 
   useEffect(() => {
     loadOrgs();
   }, [loadOrgs]);
+
+  // Live 15s polling while viewing Global Applications Feed so new applications appear automatically
+  useEffect(() => {
+    if (activeTab !== 'feed') return;
+    const timer = window.setInterval(() => {
+      void loadOrgs(true);
+    }, 15_000);
+    return () => window.clearInterval(timer);
+  }, [activeTab, loadOrgs]);
 
   const today = new Date().toISOString().slice(0, 10);
   const in30Days = new Date(Date.now() + 30 * 86400000).toISOString().slice(0, 10);
@@ -797,6 +843,114 @@ export const SuperAdminConsole: React.FC<SuperAdminConsoleProps> = ({
       setBusy(false);
     }
   };
+
+  const handleOpenAppDetail = async (appId: number) => {
+    setDetailLoading(true);
+    setFeedback(null);
+    try {
+      const res = await fetch(`/api/admin/applications/${appId}`, {
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      if (res.status === 401) {
+        onSessionExpired?.();
+        return;
+      }
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || !data.application) {
+        setFeedback({ type: 'err', text: data.error || 'Failed to load application details.' });
+        return;
+      }
+      setDetailApp(data);
+      setAdminNotesInput(data.application.adminNotes || '');
+      setExamSeatPlanInput(data.application.examSeatPlan || '');
+    } finally {
+      setDetailLoading(false);
+    }
+  };
+
+  const handleUpdateAppStatus = async (
+    appId: number,
+    status?: 'submitted_pending' | 'verified' | 'rejected',
+    paymentStatus?: 'verifying' | 'approved' | 'rejected',
+    options?: { fromModal?: boolean }
+  ) => {
+    setDetailActionBusy(true);
+    setFeedback(null);
+    try {
+      const payload: Record<string, any> = {};
+      if (status) payload.status = status;
+      if (paymentStatus) payload.paymentStatus = paymentStatus;
+      if (options?.fromModal) {
+        payload.adminNotes = adminNotesInput;
+        payload.examSeatPlan = examSeatPlanInput;
+      }
+
+      const res = await fetch(`/api/admin/applications/${appId}/status`, {
+        method: 'PATCH',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify(payload),
+      });
+      if (res.status === 401) {
+        onSessionExpired?.();
+        return;
+      }
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        setFeedback({ type: 'err', text: data.error || 'Failed to update applicant status.' });
+        return;
+      }
+
+      const statusLabel =
+        status === 'verified'
+          ? 'Approved / Verified'
+          : status === 'submitted_pending'
+          ? 'Moved to Waiting / Pending'
+          : status === 'rejected'
+          ? 'Rejected'
+          : 'Seat & Notes Saved';
+
+      setFeedback({
+        type: 'ok',
+        text: `${data.application?.applicationCode || `Application #${appId}`}: ${statusLabel} (Synced).`,
+      });
+
+      if (options?.fromModal) {
+        setDetailApp(null);
+      }
+      if (inspectorData) {
+        void openInspector(inspectorData.tenant.id);
+      }
+      await loadOrgs(true);
+    } finally {
+      setDetailActionBusy(false);
+    }
+  };
+
+  const parsedDetailEducation: EducationEntry[] = useMemo(() => {
+    if (!detailApp?.application.educationJson) return [];
+    try {
+      return JSON.parse(detailApp.application.educationJson) as EducationEntry[];
+    } catch {
+      return [];
+    }
+  }, [detailApp]);
+
+  const parsedDetailExperience: ExperienceEntry[] = useMemo(() => {
+    if (!detailApp?.application.experienceJson) return [];
+    try {
+      return JSON.parse(detailApp.application.experienceJson) as ExperienceEntry[];
+    } catch {
+      return [];
+    }
+  }, [detailApp]);
+
+  const parsedDetailSkills: string[] = useMemo(() => {
+    if (!detailApp?.application.documentsJson) return [];
+    return parseDocumentsJson(detailApp.application.documentsJson).skills;
+  }, [detailApp]);
 
   return (
     <div className="mx-auto max-w-[1360px] space-y-6 px-4 py-8 sm:px-6">
@@ -1317,15 +1471,26 @@ export const SuperAdminConsole: React.FC<SuperAdminConsoleProps> = ({
                   className="min-h-[40px] rounded-lg border border-[var(--border-hairline)] bg-[var(--surface-card)] px-3 text-xs font-medium"
                 >
                   <option value="all">All Statuses</option>
-                  <option value="submitted_pending">Submitted / Pending</option>
+                  <option value="submitted_pending">Waiting / Pending</option>
                   <option value="payment_verifying">Payment Verifying</option>
-                  <option value="verified">Verified</option>
+                  <option value="verified">Approved / Verified</option>
                   <option value="rejected">Rejected</option>
                 </select>
+                <span className="font-mono-tabular text-xs font-medium text-[var(--text-muted)]">
+                  {filteredFeed.length} / {recentGlobalApps.length}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => void loadOrgs(true)}
+                  className="inline-flex min-h-[40px] items-center gap-1.5 rounded-lg border border-[var(--border-hairline)] px-3 text-xs font-semibold text-[var(--text-primary)] hover:bg-[var(--surface-subtle)] whitespace-nowrap"
+                >
+                  <RefreshCw className="h-3.5 w-3.5" />
+                  <span>Refresh Live</span>
+                </button>
               </div>
 
               <div className="card-surface overflow-x-auto">
-                <table className="w-full min-w-[920px] text-left text-xs">
+                <table className="w-full min-w-[1060px] text-left text-xs">
                   <thead>
                     <tr className="border-b border-[var(--border-hairline)] bg-[var(--surface-subtle)] text-[var(--text-muted)]">
                       <th className="px-4 py-3 font-semibold">Application ID</th>
@@ -1334,7 +1499,7 @@ export const SuperAdminConsole: React.FC<SuperAdminConsoleProps> = ({
                       <th className="px-4 py-3 font-semibold">Circular</th>
                       <th className="px-4 py-3 font-semibold">Payment & Fee</th>
                       <th className="px-4 py-3 font-semibold">Status</th>
-                      <th className="px-4 py-3 font-semibold text-right">Action</th>
+                      <th className="px-4 py-3 font-semibold text-right">Review & Actions</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-[var(--border-hairline)]">
@@ -1375,21 +1540,70 @@ export const SuperAdminConsole: React.FC<SuperAdminConsoleProps> = ({
                           </td>
                           <td className="px-4 py-3">
                             <span className={`font-bold uppercase ${statusTextColor(app.status)}`}>
-                              {app.status.replace('_', ' ')}
+                              {app.status === 'submitted_pending'
+                                ? 'WAITING / PENDING'
+                                : app.status === 'verified'
+                                ? 'APPROVED / VERIFIED'
+                                : app.status.replace('_', ' ')}
                             </span>
-                            <p className="text-[11px] text-[var(--text-muted)]">
+                            <p className="font-mono-tabular text-[11px] text-[var(--text-muted)]">
                               {app.submittedAt ? String(app.submittedAt).slice(0, 10) : '—'}
                             </p>
+                            {app.examSeatPlan && (
+                              <p className="mt-0.5 max-w-[170px] truncate text-[10px] font-medium text-[var(--brand-primary)]">
+                                Seat: {app.examSeatPlan}
+                              </p>
+                            )}
                           </td>
                           <td className="px-4 py-3 text-right">
-                            <button
-                              type="button"
-                              onClick={() => onOpenTenantAdmin(app.tenantId)}
-                              className="inline-flex min-h-[34px] items-center gap-1 rounded-lg border border-[var(--border-hairline)] px-2.5 text-[11px] font-semibold text-[var(--brand-navy)] hover:bg-[var(--surface-subtle)] whitespace-nowrap"
-                            >
-                              <SlidersHorizontal className="h-3 w-3" />
-                              <span>Manage Org</span>
-                            </button>
+                            <div className="inline-flex items-center justify-end gap-1.5">
+                              <button
+                                type="button"
+                                disabled={detailLoading}
+                                onClick={() => void handleOpenAppDetail(app.id)}
+                                className="inline-flex min-h-[34px] items-center gap-1 rounded-lg border border-[var(--brand-primary)]/40 bg-[var(--brand-primary)]/5 px-2.5 text-[11px] font-bold text-[var(--brand-primary)] hover:bg-[var(--brand-primary)]/10 whitespace-nowrap shrink-0"
+                              >
+                                <Eye className="h-3.5 w-3.5" />
+                                <span>Details</span>
+                              </button>
+                              <button
+                                type="button"
+                                disabled={detailActionBusy || app.status === 'verified'}
+                                onClick={() => void handleUpdateAppStatus(app.id, 'verified', 'approved')}
+                                className="inline-flex min-h-[34px] items-center gap-1 rounded-lg border border-[var(--status-success)]/40 px-2.5 text-[11px] font-semibold text-[var(--status-success)] hover:bg-[var(--status-success)]/10 disabled:opacity-45 whitespace-nowrap shrink-0"
+                              >
+                                <CheckCircle2 className="h-3 w-3" />
+                                <span>Approve</span>
+                              </button>
+                              <button
+                                type="button"
+                                disabled={detailActionBusy || app.status === 'submitted_pending'}
+                                onClick={() =>
+                                  void handleUpdateAppStatus(app.id, 'submitted_pending', 'verifying')
+                                }
+                                className="inline-flex min-h-[34px] items-center gap-1 rounded-lg border border-amber-500/40 px-2.5 text-[11px] font-semibold text-amber-700 hover:bg-amber-500/10 disabled:opacity-45 whitespace-nowrap shrink-0"
+                              >
+                                <Clock className="h-3 w-3" />
+                                <span>Waiting</span>
+                              </button>
+                              <button
+                                type="button"
+                                disabled={detailActionBusy || app.status === 'rejected'}
+                                onClick={() => void handleUpdateAppStatus(app.id, 'rejected', 'rejected')}
+                                className="inline-flex min-h-[34px] items-center gap-1 rounded-lg border border-[var(--status-danger)]/40 px-2.5 text-[11px] font-semibold text-[var(--status-danger)] hover:bg-[var(--status-danger)]/10 disabled:opacity-45 whitespace-nowrap shrink-0"
+                              >
+                                <XCircle className="h-3 w-3" />
+                                <span>Reject</span>
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => onOpenTenantAdmin(app.tenantId)}
+                                className="inline-flex min-h-[34px] items-center gap-1 rounded-lg border border-[var(--border-hairline)] px-2.5 text-[11px] font-semibold text-[var(--brand-navy)] hover:bg-[var(--surface-subtle)] whitespace-nowrap shrink-0"
+                              >
+                                <SlidersHorizontal className="h-3 w-3" />
+                                <span>Org Admin</span>
+                              </button>
+                            </div>
                           </td>
                         </tr>
                       ))
@@ -1928,7 +2142,7 @@ export const SuperAdminConsole: React.FC<SuperAdminConsoleProps> = ({
                   {/* Recent Applicants */}
                   <div>
                     <h3 className="mb-2 text-xs font-bold uppercase tracking-wider text-[var(--text-muted)]">
-                      Recent Applicants (Last {inspectorData.recentApps.length})
+                      Recent Applicants ({inspectorData.recentApps.length})
                     </h3>
                     <div className="overflow-x-auto rounded-lg border border-[var(--border-hairline)]">
                       <table className="w-full text-left text-xs">
@@ -1939,12 +2153,13 @@ export const SuperAdminConsole: React.FC<SuperAdminConsoleProps> = ({
                             <th className="px-3 py-2 font-semibold">Masked NID</th>
                             <th className="px-3 py-2 font-semibold">Payment / TrxID</th>
                             <th className="px-3 py-2 font-semibold">Status</th>
+                            <th className="px-3 py-2 text-right font-semibold">Review</th>
                           </tr>
                         </thead>
                         <tbody className="divide-y divide-[var(--border-hairline)]">
                           {inspectorData.recentApps.length === 0 ? (
                             <tr>
-                              <td colSpan={5} className="px-3 py-4 text-center text-[var(--text-muted)]">
+                              <td colSpan={6} className="px-3 py-4 text-center text-[var(--text-muted)]">
                                 No applications yet.
                               </td>
                             </tr>
@@ -1961,6 +2176,17 @@ export const SuperAdminConsole: React.FC<SuperAdminConsoleProps> = ({
                                 </td>
                                 <td className={`px-3 py-2 font-bold uppercase ${statusTextColor(a.status)}`}>
                                   {a.status.replace('_', ' ')}
+                                </td>
+                                <td className="px-3 py-2 text-right">
+                                  <button
+                                    type="button"
+                                    disabled={detailLoading}
+                                    onClick={() => void handleOpenAppDetail(a.id)}
+                                    className="inline-flex min-h-[30px] items-center gap-1 rounded border border-[var(--border-hairline)] px-2.5 text-[11px] font-semibold text-[var(--brand-primary)] hover:bg-[var(--surface-subtle)] whitespace-nowrap"
+                                  >
+                                    <Eye className="h-3 w-3" />
+                                    <span>Details</span>
+                                  </button>
                                 </td>
                               </tr>
                             ))
@@ -2622,6 +2848,403 @@ export const SuperAdminConsole: React.FC<SuperAdminConsoleProps> = ({
                 </button>
               </div>
             </form>
+          </div>
+        </div>
+      )}
+
+      {/* Super Admin Applicant Detail, Decrypted Documents & Status Action Modal */}
+      {detailApp && (
+        <div
+          className="fixed inset-0 z-[55] flex items-center justify-center bg-black/60 p-4"
+          role="dialog"
+          aria-modal="true"
+        >
+          <div className="card-surface max-h-[92vh] w-full max-w-3xl overflow-y-auto p-6">
+            <div className="flex items-start justify-between gap-3 border-b border-[var(--border-hairline)] pb-3">
+              <div>
+                <p className="font-mono-tabular text-xs font-bold text-[var(--brand-primary)]">
+                  {detailApp.application.applicationCode || `DRAFT #${detailApp.application.id}`} ·{' '}
+                  {detailApp.application.status.toUpperCase()}
+                </p>
+                <h3 className="text-lg font-bold text-[var(--text-primary)]">
+                  {detailApp.application.fullName || 'Unnamed Applicant'}
+                </h3>
+                {(detailApp.application.tenantNameEn || detailApp.application.jobTitleEn) && (
+                  <p className="mt-0.5 text-xs text-[var(--text-muted)]">
+                    {detailApp.application.tenantNameEn}
+                    {detailApp.application.jobTitleEn ? ` · ${detailApp.application.jobTitleEn}` : ''}
+                  </p>
+                )}
+              </div>
+              <button
+                type="button"
+                onClick={() => setDetailApp(null)}
+                className="min-h-[40px] min-w-[40px] rounded-lg p-2 text-[var(--text-muted)] hover:bg-[var(--surface-subtle)]"
+              >
+                <X className="h-5 w-5" />
+              </button>
+            </div>
+
+            <div className="mt-4 space-y-5 text-sm">
+              <div className="grid grid-cols-2 gap-3 rounded-xl border border-[var(--border-hairline)] bg-[var(--surface-subtle)]/40 p-4 text-xs sm:grid-cols-3">
+                <div>
+                  <span className="text-[var(--text-muted)]">Father&apos;s Name</span>
+                  <p className="font-semibold">{detailApp.application.fatherName || '—'}</p>
+                </div>
+                <div>
+                  <span className="text-[var(--text-muted)]">Mother&apos;s Name</span>
+                  <p className="font-semibold">{detailApp.application.motherName || '—'}</p>
+                </div>
+                <div>
+                  <span className="text-[var(--text-muted)]">NID</span>
+                  <p className="font-mono-tabular font-semibold">{detailApp.application.nid || '—'}</p>
+                </div>
+                <div>
+                  <span className="text-[var(--text-muted)]">Mobile</span>
+                  <p className="font-mono-tabular font-semibold">{detailApp.application.mobile || '—'}</p>
+                </div>
+                <div>
+                  <span className="text-[var(--text-muted)]">District</span>
+                  <p className="font-semibold">{detailApp.application.district || '—'}</p>
+                </div>
+                <div>
+                  <span className="text-[var(--text-muted)]">DOB</span>
+                  <p className="font-mono-tabular font-semibold">{detailApp.application.dob || '—'}</p>
+                </div>
+                <div>
+                  <span className="text-[var(--text-muted)]">Payment & TrxID</span>
+                  <p className="font-mono-tabular font-semibold text-[var(--brand-primary)]">
+                    {detailApp.application.paymentMethod || '—'} · {detailApp.application.trxId || '—'}
+                  </p>
+                </div>
+                <div>
+                  <span className="text-[var(--text-muted)]">Sender Number</span>
+                  <p className="font-mono-tabular font-semibold">
+                    {detailApp.application.senderNumber || '—'}
+                  </p>
+                </div>
+                <div>
+                  <span className="text-[var(--text-muted)]">Email</span>
+                  <p className="truncate font-medium">{detailApp.application.email || '—'}</p>
+                </div>
+                {detailApp.application.presentAddress && (
+                  <div className="col-span-2 sm:col-span-3">
+                    <span className="text-[var(--text-muted)]">Present Address</span>
+                    <p className="font-medium">{detailApp.application.presentAddress}</p>
+                  </div>
+                )}
+                {detailApp.application.expectedSalary && (
+                  <div>
+                    <span className="text-[var(--text-muted)]">Expected Salary</span>
+                    <p className="font-mono-tabular font-semibold">
+                      {detailApp.application.expectedSalary}
+                    </p>
+                  </div>
+                )}
+              </div>
+
+              {parsedDetailEducation.length > 0 && (
+                <div>
+                  <p className="mb-2 text-xs font-bold text-[var(--text-primary)]">
+                    Academic Qualifications ({parsedDetailEducation.length})
+                  </p>
+                  <div className="divide-y divide-[var(--border-hairline)] rounded-xl border border-[var(--border-hairline)] text-xs">
+                    {parsedDetailEducation.map((edu, idx) => (
+                      <div key={edu.id || idx} className="flex flex-wrap justify-between gap-2 p-3">
+                        <div>
+                          <p className="font-bold text-[var(--text-primary)]">
+                            {edu.degree} ({edu.subject})
+                          </p>
+                          <p className="text-[var(--text-muted)]">{edu.institution}</p>
+                        </div>
+                        <div className="text-right font-mono-tabular">
+                          <p className="font-semibold text-[var(--brand-primary)]">{edu.result}</p>
+                          <p className="text-[var(--text-muted)]">Year: {edu.passingYear}</p>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              {parsedDetailExperience.length > 0 && (
+                <div>
+                  <p className="mb-2 text-xs font-bold text-[var(--text-primary)]">
+                    Work Experience ({parsedDetailExperience.length})
+                  </p>
+                  <div className="divide-y divide-[var(--border-hairline)] rounded-xl border border-[var(--border-hairline)] text-xs">
+                    {parsedDetailExperience.map((exp, idx) => (
+                      <div key={exp.id || idx} className="p-3">
+                        <div className="flex justify-between gap-2">
+                          <span className="font-bold text-[var(--text-primary)]">
+                            {exp.designation} — {exp.organization}
+                          </span>
+                          <span className="font-mono-tabular text-[var(--text-muted)]">
+                            {exp.startDate} – {exp.endDate}
+                          </span>
+                        </div>
+                        {exp.responsibilities && (
+                          <p className="mt-1 text-[var(--text-secondary)]">{exp.responsibilities}</p>
+                        )}
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              {parsedDetailSkills.length > 0 && (
+                <div>
+                  <p className="mb-2 text-xs font-bold text-[var(--text-primary)]">
+                    Candidate Skills ({parsedDetailSkills.length})
+                  </p>
+                  <div className="flex flex-wrap gap-1.5 rounded-xl border border-[var(--border-hairline)] bg-[var(--surface-subtle)]/35 p-3">
+                    {parsedDetailSkills.map((skill) => (
+                      <span
+                        key={skill}
+                        className="rounded-lg border border-[var(--border-hairline)] bg-white px-2.5 py-1 text-xs font-semibold text-[var(--text-primary)]"
+                      >
+                        {skill}
+                      </span>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              {detailApp.documents.length > 0 && (
+                <div>
+                  <p className="mb-2 text-xs font-bold text-[var(--text-primary)]">
+                    AES-256 Decrypted Documents ({detailApp.documents.length})
+                  </p>
+                  <div className="grid grid-cols-2 gap-3 sm:grid-cols-3">
+                    {detailApp.documents.map((doc) => {
+                      const docLabels: Record<string, string> = {
+                        photo: 'Passport Photo',
+                        signature: 'Signature',
+                        nid: 'National ID (NID)',
+                        nid_front: 'NID — Front Side',
+                        nid_back: 'NID — Back Side',
+                        certificate: 'Academic Certificate',
+                        cv: 'CV / Resume',
+                        reference_letter: 'Reference Letter',
+                        skill_certificate: 'Skill Certificate',
+                      };
+                      const label =
+                        docLabels[doc.docType] ||
+                        (isAcademicCertificateDocType(doc.docType)
+                          ? `Academic Certificate (${doc.docType.replace('certificate_', '#')})`
+                          : isSkillCertificateDocType(doc.docType)
+                          ? `Skill Certificate (${doc.docType.replace('skill_certificate_', '#')})`
+                          : isReferenceLetterDocType(doc.docType)
+                          ? `Reference Letter (${doc.docType.replace('reference_letter_', '#')})`
+                          : doc.docType);
+                      const isImg = Boolean(
+                        doc.dataUri &&
+                          (doc.mimeType.startsWith('image/') || doc.dataUri.startsWith('data:image/'))
+                      );
+                      return (
+                        <div
+                          key={doc.id || doc.docType}
+                          className="flex flex-col justify-between rounded-lg border border-[var(--border-hairline)] p-2.5 text-xs"
+                        >
+                          <div>
+                            <p className="font-bold text-[var(--brand-primary)]">{label}</p>
+                            <p className="truncate text-[11px] text-[var(--text-muted)]">
+                              {doc.fileName}
+                            </p>
+                            {isImg && doc.dataUri ? (
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setPreviewDoc({
+                                    label,
+                                    mimeType: doc.mimeType,
+                                    dataUri: doc.dataUri || '',
+                                    fileName: doc.fileName,
+                                  })
+                                }
+                                className="group relative mt-2 block w-full overflow-hidden rounded border border-[var(--border-hairline)] bg-white"
+                              >
+                                <img
+                                  src={doc.dataUri}
+                                  alt={doc.fileName}
+                                  className={`w-full object-contain ${
+                                    doc.docType === 'signature'
+                                      ? 'h-16 p-1'
+                                      : doc.docType === 'photo'
+                                      ? 'h-28 object-cover'
+                                      : 'h-28 p-1'
+                                  }`}
+                                />
+                                <span className="absolute right-1.5 bottom-1.5 inline-flex items-center gap-1 rounded bg-black/70 px-1.5 py-0.5 text-[10px] font-semibold text-white">
+                                  <ZoomIn className="h-3 w-3" />
+                                  Zoom
+                                </span>
+                              </button>
+                            ) : doc.dataUri ? (
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setPreviewDoc({
+                                    label,
+                                    mimeType: doc.mimeType,
+                                    dataUri: doc.dataUri || '',
+                                    fileName: doc.fileName,
+                                  })
+                                }
+                                className="mt-2 inline-flex min-h-[34px] items-center gap-1.5 rounded border border-[var(--border-hairline)] bg-[var(--surface-subtle)] px-2.5 font-semibold text-[var(--brand-primary)] hover:bg-[var(--border-hairline)]"
+                              >
+                                <FileText className="h-3.5 w-3.5" />
+                                <span>Preview PDF</span>
+                              </button>
+                            ) : null}
+                          </div>
+                          {doc.dataUri && (
+                            <a
+                              href={doc.dataUri}
+                              download={doc.fileName}
+                              className="mt-2 inline-flex items-center gap-1 text-[11px] font-semibold text-[var(--text-secondary)] hover:text-[var(--brand-primary)]"
+                            >
+                              <Download className="h-3 w-3" />
+                              <span>Download</span>
+                            </a>
+                          )}
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
+
+              <div>
+                <label className="mb-1 block text-xs font-semibold text-[var(--text-primary)]">
+                  Interview / Exam Seat Plan & Time (Visible on Public Applicant Copy)
+                </label>
+                <input
+                  type="text"
+                  value={examSeatPlanInput}
+                  onChange={(e) => setExamSeatPlanInput(e.target.value)}
+                  placeholder="e.g. Room 402, BIAM Foundation, Dhaka · 24 May 2026, 10:00 AM"
+                  className="min-h-[42px] w-full rounded-[10px] border border-[var(--border-hairline)] px-3 text-xs"
+                />
+              </div>
+
+              <div>
+                <label className="mb-1 block text-xs font-semibold text-[var(--text-muted)]">
+                  Super Admin / Review Notes
+                </label>
+                <textarea
+                  rows={2}
+                  value={adminNotesInput}
+                  onChange={(e) => setAdminNotesInput(e.target.value)}
+                  className="w-full rounded-[10px] border border-[var(--border-hairline)] p-2.5 text-xs"
+                />
+              </div>
+
+              <div className="flex flex-wrap justify-end gap-2 border-t border-[var(--border-hairline)] pt-4">
+                <button
+                  type="button"
+                  disabled={detailActionBusy}
+                  onClick={() =>
+                    void handleUpdateAppStatus(
+                      detailApp.application.id,
+                      'rejected',
+                      'rejected',
+                      { fromModal: true }
+                    )
+                  }
+                  className="inline-flex min-h-[42px] items-center gap-1.5 rounded-[10px] border border-[var(--status-danger)] px-4 text-xs font-semibold text-[var(--status-danger)] hover:bg-[var(--status-danger)]/10 whitespace-nowrap"
+                >
+                  <XCircle className="h-4 w-4" />
+                  <span>Reject</span>
+                </button>
+                <button
+                  type="button"
+                  disabled={detailActionBusy}
+                  onClick={() =>
+                    void handleUpdateAppStatus(
+                      detailApp.application.id,
+                      'submitted_pending',
+                      'verifying',
+                      { fromModal: true }
+                    )
+                  }
+                  className="inline-flex min-h-[42px] items-center gap-1.5 rounded-[10px] border border-amber-500/50 px-4 text-xs font-semibold text-amber-800 hover:bg-amber-500/10 whitespace-nowrap"
+                >
+                  <Clock className="h-4 w-4" />
+                  <span>Mark Waiting</span>
+                </button>
+                <button
+                  type="button"
+                  disabled={detailActionBusy}
+                  onClick={() =>
+                    void handleUpdateAppStatus(detailApp.application.id, undefined, undefined, {
+                      fromModal: true,
+                    })
+                  }
+                  className="inline-flex min-h-[42px] items-center gap-1.5 rounded-[10px] border border-[var(--border-hairline)] px-4 text-xs font-semibold text-[var(--text-primary)] hover:bg-[var(--surface-subtle)] whitespace-nowrap"
+                >
+                  <CalendarClock className="h-4 w-4 text-[var(--brand-primary)]" />
+                  <span>Save Seat & Notes</span>
+                </button>
+                <button
+                  type="button"
+                  disabled={detailActionBusy}
+                  onClick={() =>
+                    void handleUpdateAppStatus(
+                      detailApp.application.id,
+                      'verified',
+                      'approved',
+                      { fromModal: true }
+                    )
+                  }
+                  className="btn-primary inline-flex min-h-[42px] items-center gap-1.5 px-5 text-xs whitespace-nowrap"
+                >
+                  <CheckCircle2 className="h-4 w-4" />
+                  <span>Approve & Verify</span>
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Document Zoom / PDF Preview Modal (Super Admin) */}
+      {previewDoc && (
+        <div
+          className="fixed inset-0 z-[70] flex items-center justify-center bg-black/75 p-4"
+          role="dialog"
+          aria-modal="true"
+        >
+          <div className="card-surface flex max-h-[90vh] w-full max-w-3xl flex-col overflow-hidden p-4">
+            <div className="flex items-center justify-between border-b border-[var(--border-hairline)] pb-3">
+              <div>
+                <p className="text-sm font-bold text-[var(--text-primary)]">{previewDoc.label}</p>
+                <p className="text-xs text-[var(--text-muted)]">{previewDoc.fileName}</p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setPreviewDoc(null)}
+                className="min-h-[36px] min-w-[36px] rounded-lg p-1.5 text-[var(--text-muted)] hover:bg-[var(--surface-subtle)]"
+              >
+                <X className="h-5 w-5" />
+              </button>
+            </div>
+            <div className="mt-3 flex-1 overflow-auto rounded-lg bg-[var(--surface-subtle)] p-2">
+              {previewDoc.mimeType.startsWith('image/') ||
+              previewDoc.dataUri.startsWith('data:image/') ? (
+                <img
+                  src={previewDoc.dataUri}
+                  alt={previewDoc.fileName}
+                  className="mx-auto max-h-[70vh] w-auto rounded object-contain"
+                />
+              ) : (
+                <iframe
+                  src={previewDoc.dataUri}
+                  title={previewDoc.fileName}
+                  className="h-[70vh] w-full rounded bg-white"
+                />
+              )}
+            </div>
           </div>
         </div>
       )}

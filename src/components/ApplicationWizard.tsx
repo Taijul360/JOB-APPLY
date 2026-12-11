@@ -207,19 +207,58 @@ export const ApplicationWizard: React.FC<ApplicationWizardProps> = ({
     };
   }, []);
 
-  // Load or initialize draft
+  const defaultJobIdRef = useRef<number>(jobs[0]?.id || 0);
+  useEffect(() => {
+    if (jobs[0]?.id) defaultJobIdRef.current = jobs[0].id;
+  }, [jobs]);
+
+  // Load explicit draft (OTP resume or browser refresh) or initialize a brand-new Step 1 draft
   useEffect(() => {
     let cancelled = false;
+    const resetBlankWizardState = (chosenJobId: number) => {
+      setJobPostId(chosenJobId);
+      setFullName('');
+      setFatherName('');
+      setMotherName('');
+      setDob('');
+      setNid('');
+      setMobile('');
+      setEmail('');
+      setDistrict('');
+      setPresentAddress('');
+      setExpectedSalary('');
+      setHoneypot('');
+      setCaptchaAnswer('');
+      setEducation([
+        { id: `edu-${Date.now()}`, degree: '', institution: '', subject: '', passingYear: '', result: '' },
+      ]);
+      setExperience([]);
+      setDocs({});
+      setDocPreviews({});
+      setSkills([]);
+      setSkillInput('');
+      setPaymentMethod('');
+      setSenderNumber('');
+      setTrxId('');
+      setPaymentStatus('unpaid');
+      setDeclarationAccepted(false);
+      setIdleLocked(false);
+      setStep(1);
+      setMaxStepReached(1);
+      setLastSavedText('');
+    };
+
     async function init() {
       setLoading(true);
       setErrorMsg(null);
+      const chosenJobId = initialJobPostId || defaultJobIdRef.current || 0;
+      const storedKey = `bankjob_draft_${tenant.slug}`;
+
       try {
         await refreshCaptcha();
-        const storedKey = `bankjob_draft_${tenant.slug}`;
-        const tokenToLoad = initialDraftToken || localStorage.getItem(storedKey);
 
-        if (tokenToLoad) {
-          const res = await fetch(`/api/applications/draft/${tokenToLoad}`);
+        if (initialDraftToken) {
+          const res = await fetch(`/api/applications/draft/${initialDraftToken}`);
           if (res.ok) {
             const data = await res.json();
             const app: ApplicationRecord = data.application;
@@ -273,6 +312,15 @@ export const ApplicationWizard: React.FC<ApplicationWizardProps> = ({
               return;
             }
           }
+          // Explicit draft token was invalid or already submitted — clear and start fresh
+          localStorage.removeItem(storedKey);
+        } else {
+          // Clicking "Start Application" / "Apply for This Position" must ALWAYS begin a clean Step 1 draft
+          localStorage.removeItem(storedKey);
+        }
+
+        if (!cancelled) {
+          resetBlankWizardState(chosenJobId);
         }
 
         // Start a fresh draft on server
@@ -281,7 +329,7 @@ export const ApplicationWizard: React.FC<ApplicationWizardProps> = ({
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
             tenantSlug: tenant.slug,
-            jobPostId: initialJobPostId || jobs[0]?.id,
+            jobPostId: chosenJobId || undefined,
           }),
         });
         const startData = await startRes.json();
@@ -289,9 +337,16 @@ export const ApplicationWizard: React.FC<ApplicationWizardProps> = ({
         if (!cancelled) {
           setDraftToken(startData.draftToken);
           localStorage.setItem(storedKey, startData.draftToken);
-          const initStep = startData.application.currentStep || 1;
+          if (startData.application?.jobPostId) {
+            setJobPostId(startData.application.jobPostId);
+          }
+          const initStep = startData.application?.currentStep || 1;
           setStep(initStep);
           setMaxStepReached(initStep);
+          // Sync browser URL to this fresh draft so refreshing mid-application keeps progress,
+          // while navigating back and clicking Start Application starts fresh again.
+          const querySuffix = chosenJobId ? `?job=${chosenJobId}` : '';
+          window.history.replaceState({}, '', `/j/${tenant.slug}/apply/${startData.draftToken}${querySuffix}`);
         }
       } catch (err: any) {
         if (!cancelled) setErrorMsg(err.message || 'Failed to initialize wizard');
@@ -303,7 +358,7 @@ export const ApplicationWizard: React.FC<ApplicationWizardProps> = ({
     return () => {
       cancelled = true;
     };
-  }, [tenant.slug, tenant.id, initialDraftToken, initialJobPostId, jobs, refreshCaptcha]);
+  }, [tenant.slug, tenant.id, initialDraftToken, initialJobPostId, refreshCaptcha]);
 
   const transitionToStep = (target: number) => {
     setDirection(target >= step ? 1 : -1);
@@ -619,6 +674,33 @@ export const ApplicationWizard: React.FC<ApplicationWizardProps> = ({
   const handleSaveStep4 = async () => {
     if (!draftToken) return;
     setErrorMsg(null);
+
+    const docList = Object.values(docs);
+    const missingLabels: string[] = [];
+    if (!docs.photo) missingLabels.push(lang === 'bn' ? 'পাসপোর্ট ছবি' : 'Passport Photo');
+    if (!docs.signature) missingLabels.push(lang === 'bn' ? 'স্বাক্ষর' : 'Signature');
+    if (!(docs.nid_front && docs.nid_back) && !docs.nid) {
+      if (!docs.nid_front) missingLabels.push(lang === 'bn' ? 'NID সামনের অংশ' : 'NID Front Side');
+      if (!docs.nid_back) missingLabels.push(lang === 'bn' ? 'NID পেছনের অংশ' : 'NID Back Side');
+    }
+    if (!docs.cv) missingLabels.push(lang === 'bn' ? 'CV / জীবনবৃত্তান্ত' : 'CV / Resume');
+    if (!docList.some((d) => isAcademicCertificateDocType(d.docType))) {
+      missingLabels.push(lang === 'bn' ? 'শিক্ষাগত সনদপত্র' : 'Academic Certificate');
+    }
+    if (!docList.some((d) => isReferenceLetterDocType(d.docType))) {
+      missingLabels.push(lang === 'bn' ? 'রেফারেন্স লেটার' : 'Reference Letter');
+    }
+
+    if (missingLabels.length > 0) {
+      setErrorMsg(
+        lang === 'bn'
+          ? `পরবর্তী ধাপে যেতে অনুগ্রহ করে সকল আবশ্যিক ডকুমেন্ট আপলোড করুন: ${missingLabels.join(', ')}`
+          : `Please upload all required documents before proceeding: ${missingLabels.join(', ')}`
+      );
+      window.scrollTo({ top: 0, behavior: 'smooth' });
+      return;
+    }
+
     setSaving(true);
     try {
       const res = await fetch(`/api/applications/${draftToken}/step/4`, {
@@ -2111,20 +2193,26 @@ export const ApplicationWizard: React.FC<ApplicationWizardProps> = ({
                 </label>
               </div>
 
-              {/* 3. Dedicated Reference Letter Section */}
+              {/* 3. Dedicated Reference Letter Section (Required) */}
               <div className="space-y-3 rounded-xl border border-[var(--border-hairline)] p-4 sm:p-5">
                 <div className="flex flex-wrap items-start justify-between gap-2">
                   <div>
                     <p className="text-sm font-bold text-[var(--text-primary)]">
-                      {t.docRefLetter}
+                      {t.docRefLetter} *
                     </p>
                     <p className="mt-0.5 text-xs text-[var(--text-muted)]">
                       {lang === 'bn'
-                        ? 'পূর্ববর্তী কর্মস্থল, শিক্ষক বা সুপারিশকারীর কাছ থেকে প্রাপ্ত রেফারেন্স লেটার এখানে আপলোড করুন।'
-                        : 'Upload a Reference Letter from your previous employer, supervisor, or academic referee (Optional / Recommended).'}
+                        ? 'পূর্ববর্তী কর্মস্থল, শিক্ষক বা পরিচিত সুপারিশকারীর কাছ থেকে প্রাপ্ত রেফারেন্স লেটার এখানে আপলোড করুন (সর্বনিম্ন ১টি রেফারেন্স লেটার আপলোড করা আবশ্যক)।'
+                        : 'Upload a Reference Letter from your previous employer, supervisor, or academic referee (At least 1 Reference Letter is required).'}
                     </p>
                   </div>
-                  <span className="font-mono-tabular text-xs font-semibold text-[var(--text-muted)]">
+                  <span
+                    className={`font-mono-tabular text-xs font-semibold ${
+                      referenceLetterDocs.length > 0
+                        ? 'text-[var(--brand-primary)]'
+                        : 'text-[var(--status-warning)]'
+                    }`}
+                  >
                     {referenceLetterDocs.length} {lang === 'bn' ? 'টি আপলোড হয়েছে' : 'uploaded'}
                   </span>
                 </div>
@@ -2148,7 +2236,7 @@ export const ApplicationWizard: React.FC<ApplicationWizardProps> = ({
                   </div>
                 )}
 
-                <label className="flex min-h-[44px] cursor-pointer items-center justify-center gap-2 rounded-[10px] border border-dashed border-[var(--brand-primary)]/70 bg-[var(--surface-subtle)] px-4 text-xs font-semibold text-[var(--brand-primary)] hover:bg-[var(--brand-primary)]/5">
+                <label className="flex min-h-[46px] cursor-pointer items-center justify-center gap-2 rounded-[10px] border border-dashed border-[var(--brand-primary)] bg-[var(--brand-primary)]/5 px-4 text-xs font-bold text-[var(--brand-primary)] hover:bg-[var(--brand-primary)]/10">
                   <Upload className="h-4 w-4" />
                   <span>
                     {uploadingType?.startsWith('reference_letter')

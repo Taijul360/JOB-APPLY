@@ -42,6 +42,7 @@ import {
   bulkApplicationUpdateSchema,
   isAcademicCertificateDocType,
   isAllowedDocType,
+  isReferenceLetterDocType,
   jobPostSchema,
   jobPostUpdateSchema,
   mongoConfigSchema,
@@ -1315,8 +1316,8 @@ export function mountStandaloneRouter(app: Express) {
         successToken: null,
         successViewedAt: null,
         applicationCode: null,
-        currentStep: validJobId ? 2 : 1,
-        maxStepReached: validJobId ? 2 : 1,
+        currentStep: 1,
+        maxStepReached: 1,
         status: 'draft',
         fullName: null,
         fatherName: null,
@@ -1480,6 +1481,9 @@ export function mountStandaloneRouter(app: Express) {
         const missing = ['photo', 'signature', 'cv'].filter((t) => !uploaded.has(t));
         if (!docs.some((d) => isAcademicCertificateDocType(String(d.docType || '')))) {
           missing.push('certificate');
+        }
+        if (!docs.some((d) => isReferenceLetterDocType(String(d.docType || '')))) {
+          missing.push('reference_letter');
         }
         const hasLegacyNid = uploaded.has('nid');
         if (!hasLegacyNid) {
@@ -2048,9 +2052,17 @@ export function mountStandaloneRouter(app: Express) {
 
       const tenantMap = new Map(allTenants.map((t) => [t.id, t]));
       const jobMap = new Map(allJobs.map((j) => [j.id, j]));
-      const recentGlobalApps = allApps
+      const sortedFeedApps = [...allApps]
         .filter((a) => a.status !== 'draft')
-        .slice(0, 25)
+        .sort((a, b) => {
+          const ta = new Date(a.submittedAt || a.updatedAt || 0).getTime();
+          const tb = new Date(b.submittedAt || b.updatedAt || 0).getTime();
+          if (tb !== ta) return tb - ta;
+          return (b.id || 0) - (a.id || 0);
+        });
+
+      const recentGlobalApps = sortedFeedApps
+        .slice(0, 250)
         .map((a) => {
           const t = tenantMap.get(a.tenantId);
           const j = a.jobPostId ? jobMap.get(a.jobPostId) : null;
@@ -2072,6 +2084,7 @@ export function mountStandaloneRouter(app: Express) {
             feeAmount: t?.feeAmount || 0,
             status: a.status,
             paymentStatus: a.paymentStatus,
+            examSeatPlan: a.examSeatPlan || null,
             submittedAt: a.submittedAt || a.updatedAt,
           };
         });
@@ -2102,7 +2115,7 @@ export function mountStandaloneRouter(app: Express) {
         applicantCount: apps.filter((a) => a.jobPostId === j.id).length,
       })),
       gateways,
-      recentApps: apps.slice(0, 15).map((a) => ({
+      recentApps: apps.slice(0, 100).map((a) => ({
         id: a.id,
         applicationCode: a.applicationCode,
         fullName: a.fullName,
@@ -2904,9 +2917,18 @@ export function mountStandaloneRouter(app: Express) {
       ? await mongoDb.collection('applications').findOne({ id })
       : getEphemeralStore().applications.find((a) => a.id === id);
     if (!appRow) return res.status(404).json({ error: 'Application not found.' });
-    const docs = mongoDb
-      ? await mongoDb.collection('application_documents').find({ applicationId: id }).toArray()
-      : getEphemeralStore().documents.filter((d) => d.applicationId === id);
+    if (req.adminUser?.tenantId && appRow.tenantId !== req.adminUser.tenantId) {
+      return res.status(403).json({ error: 'Forbidden for this organization.' });
+    }
+    const [docs, allTenants, orgJobs] = await Promise.all([
+      mongoDb
+        ? mongoDb.collection('application_documents').find({ applicationId: id }).toArray()
+        : Promise.resolve(getEphemeralStore().documents.filter((d) => d.applicationId === id)),
+      listTenants(mongoDb),
+      listJobs(mongoDb, appRow.tenantId),
+    ]);
+    const tenantRow = allTenants.find((t) => t.id === appRow.tenantId);
+    const jobRow = appRow.jobPostId ? orgJobs.find((j) => j.id === appRow.jobPostId) : null;
     const decryptedDocs = docs.map((d) => {
       let dataUri = '';
       try {
@@ -2917,31 +2939,62 @@ export function mountStandaloneRouter(app: Express) {
       return { id: d.id, docType: d.docType, fileName: d.fileName, mimeType: d.mimeType, fileSize: d.fileSize, dataUri };
     });
     const { _id: _, ...clean } = appRow;
-    res.json({ application: clean, documents: decryptedDocs });
+    res.json({
+      application: {
+        ...clean,
+        tenantNameEn: tenantRow?.nameEn || '',
+        tenantNameBn: tenantRow?.nameBn || '',
+        jobTitleEn: jobRow?.titleEn || '',
+        jobTitleBn: jobRow?.titleBn || '',
+        jobCode: jobRow?.code || '',
+      },
+      documents: decryptedDocs,
+    });
   });
 
   app.patch('/api/admin/applications/:id/status', requireAuth, requireAdmin, async (req: AuthRequest, res) => {
     const { mongoDb } = await getCtx();
     const id = Number(req.params.id);
     const { status, paymentStatus, adminNotes, examSeatPlan } = req.body || {};
-    const patch = {
+
+    const validStatuses = ['draft', 'payment_verifying', 'submitted_pending', 'verified', 'rejected'];
+    const validPayStatuses = ['unpaid', 'verifying', 'approved', 'rejected'];
+    if (status && !validStatuses.includes(status)) {
+      return res.status(400).json({ error: 'Invalid status value.' });
+    }
+    if (paymentStatus && !validPayStatuses.includes(paymentStatus)) {
+      return res.status(400).json({ error: 'Invalid payment status value.' });
+    }
+
+    const existing = mongoDb
+      ? await mongoDb.collection('applications').findOne({ id })
+      : getEphemeralStore().applications.find((a) => a.id === id);
+    if (!existing) return res.status(404).json({ error: 'Application not found.' });
+    if (req.adminUser?.tenantId && existing.tenantId !== req.adminUser.tenantId) {
+      return res.status(403).json({ error: 'Forbidden for this organization.' });
+    }
+
+    const nowIso = new Date().toISOString();
+    const patch: Record<string, any> = {
       ...(status ? { status } : {}),
       ...(paymentStatus ? { paymentStatus } : {}),
-      ...(typeof adminNotes === 'string' ? { adminNotes } : {}),
-      ...(typeof examSeatPlan === 'string' ? { examSeatPlan } : {}),
-      updatedAt: new Date().toISOString(),
+      ...(paymentStatus === 'approved' ? { paymentVerifiedAt: nowIso } : {}),
+      ...(typeof adminNotes === 'string' ? { adminNotes: adminNotes.slice(0, 600) } : {}),
+      ...(typeof examSeatPlan === 'string'
+        ? { examSeatPlan: examSeatPlan.trim().slice(0, 400) || null }
+        : {}),
+      updatedAt: nowIso,
     };
     if (mongoDb) {
       await mongoDb.collection('applications').updateOne({ id }, { $set: patch });
       const updated = await mongoDb.collection('applications').findOne({ id });
-      await runStandaloneAutoMirror(mongoDb, updated?.tenantId);
-      return res.json({ application: updated });
+      await runStandaloneAutoMirror(mongoDb, updated?.tenantId || existing.tenantId);
+      const { _id: _, ...clean } = updated!;
+      return res.json({ application: clean });
     }
-    const row = getEphemeralStore().applications.find((a) => a.id === id);
-    if (!row) return res.status(404).json({ error: 'Application not found.' });
-    Object.assign(row, patch);
-    await runStandaloneAutoMirror(mongoDb, row.tenantId);
-    res.json({ application: row });
+    Object.assign(existing, patch);
+    await runStandaloneAutoMirror(mongoDb, existing.tenantId);
+    res.json({ application: existing });
   });
 
   const updateTenantSettingsHandler = async (req: AuthRequest, res: any) => {

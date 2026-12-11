@@ -6,10 +6,12 @@ import {
   Briefcase,
   CalendarClock,
   CheckCircle2,
+  Clock,
   CreditCard,
   Database,
   Download,
   Edit3,
+  Eye,
   FileText,
   GraduationCap,
   LogOut,
@@ -305,9 +307,9 @@ export const AdminConsole: React.FC<AdminConsoleProps> = ({
     });
   }, [currentTenant]);
 
-  const loadAdminData = useCallback(async () => {
+  const loadAdminData = useCallback(async (silent = false) => {
     if (!token || !selectedTenantId) return;
-    setDataLoading(true);
+    if (!silent) setDataLoading(true);
     try {
       const headers = { Authorization: `Bearer ${token}` };
       const params = new URLSearchParams({
@@ -326,13 +328,17 @@ export const AdminConsole: React.FC<AdminConsoleProps> = ({
         fetch(`/api/admin/tenants/${selectedTenantId}/jobs`, { headers }),
         fetch(`/api/admin/integrations/mongodb?tenantId=${selectedTenantId}`, { headers }),
       ]);
+      if (dashRes.status === 401 || appsRes.status === 401) {
+        onSessionExpired?.();
+        return;
+      }
       if (dashRes.ok) setDashboard(await dashRes.json());
       if (appsRes.ok) {
         const ad = await appsRes.json();
         setAppsList(ad.applications || []);
         setAvailableDistricts(ad.availableDistricts || []);
         setAvailableGateways(ad.availableGateways || []);
-        setSelectedIds([]);
+        if (!silent) setSelectedIds([]);
       }
       if (jobsRes.ok) {
         const jd = await jobsRes.json();
@@ -343,7 +349,7 @@ export const AdminConsole: React.FC<AdminConsoleProps> = ({
         setMongoStatus(md.integration || null);
       }
     } finally {
-      setDataLoading(false);
+      if (!silent) setDataLoading(false);
     }
   }, [
     token,
@@ -354,16 +360,30 @@ export const AdminConsole: React.FC<AdminConsoleProps> = ({
     gatewayFilter,
     duplicatesOnly,
     searchQuery,
+    onSessionExpired,
   ]);
 
   useEffect(() => {
     loadAdminData();
   }, [loadAdminData]);
 
+  // Live 15s polling while viewing Applications or Overview tabs
+  useEffect(() => {
+    if ((activeTab !== 'applications' && activeTab !== 'analytics') || detailApp) return;
+    const timer = window.setInterval(() => {
+      void loadAdminData(true);
+    }, 15_000);
+    return () => window.clearInterval(timer);
+  }, [activeTab, detailApp, loadAdminData]);
+
   const handleOpenDetail = async (id: number) => {
     const res = await fetch(`/api/admin/applications/${id}`, {
       headers: { Authorization: `Bearer ${token}` },
     });
+    if (res.status === 401) {
+      onSessionExpired?.();
+      return;
+    }
     if (res.ok) {
       const data = await res.json();
       setDetailApp(data);
@@ -375,33 +395,55 @@ export const AdminConsole: React.FC<AdminConsoleProps> = ({
   const handleUpdateAppStatus = async (
     id: number,
     status?: string,
-    paymentStatus?: string
+    paymentStatus?: string,
+    options?: { fromModal?: boolean }
   ) => {
     setActionBusy(true);
+    setBulkFeedback(null);
     try {
+      const payload: Record<string, any> = {};
+      if (status) payload.status = status;
+      if (paymentStatus) payload.paymentStatus = paymentStatus;
+      if (options?.fromModal !== false) {
+        payload.adminNotes = adminNotesInput;
+        payload.examSeatPlan = examSeatPlanInput;
+      }
       const res = await fetch(`/api/admin/applications/${id}/status`, {
         method: 'PATCH',
         headers: {
           'Content-Type': 'application/json',
           Authorization: `Bearer ${token}`,
         },
-        body: JSON.stringify({
-          status,
-          paymentStatus,
-          adminNotes: adminNotesInput,
-          examSeatPlan: examSeatPlanInput,
-        }),
+        body: JSON.stringify(payload),
       });
+      if (res.status === 401) {
+        onSessionExpired?.();
+        return;
+      }
       if (res.ok) {
-        setDetailApp(null);
-        await loadAdminData();
+        const data = await res.json().catch(() => ({}));
+        setBulkFeedback(
+          `${data.application?.applicationCode || `#${id}`}: ${
+            status === 'verified'
+              ? 'Approved / Verified'
+              : status === 'submitted_pending'
+              ? 'Moved to Waiting / Pending'
+              : status === 'rejected'
+              ? 'Rejected'
+              : 'Seat & Notes Saved'
+          }`
+        );
+        if (options?.fromModal !== false) {
+          setDetailApp(null);
+        }
+        await loadAdminData(true);
       }
     } finally {
       setActionBusy(false);
     }
   };
 
-  const handleBulkAction = async (mode: 'verify' | 'reject' | 'seat_only') => {
+  const handleBulkAction = async (mode: 'verify' | 'waiting' | 'reject' | 'seat_only') => {
     if (selectedIds.length === 0) return;
     if (mode === 'seat_only' && !bulkSeatInput.trim()) {
       setBulkFeedback(
@@ -419,6 +461,9 @@ export const AdminConsole: React.FC<AdminConsoleProps> = ({
         payload.status = 'verified';
         payload.paymentStatus = 'approved';
         if (bulkSeatInput.trim()) payload.examSeatPlan = bulkSeatInput.trim();
+      } else if (mode === 'waiting') {
+        payload.status = 'submitted_pending';
+        payload.paymentStatus = 'verifying';
       } else if (mode === 'reject') {
         payload.status = 'rejected';
         payload.paymentStatus = 'rejected';
@@ -443,7 +488,7 @@ export const AdminConsole: React.FC<AdminConsoleProps> = ({
         );
         setSelectedIds([]);
         setBulkSeatInput('');
-        await loadAdminData();
+        await loadAdminData(true);
       } else {
         setBulkFeedback(data.error || 'Bulk update failed.');
       }
@@ -1268,14 +1313,24 @@ export const AdminConsole: React.FC<AdminConsoleProps> = ({
                       </div>
                     </div>
 
-                    <button
-                      type="button"
-                      onClick={handleExportCsv}
-                      className="btn-navy inline-flex min-h-[40px] items-center gap-2 px-4 text-xs whitespace-nowrap"
-                    >
-                      <Download className="h-3.5 w-3.5" />
-                      <span>{lang === 'bn' ? 'CSV এক্সপোর্ট' : 'Export CSV'}</span>
-                    </button>
+                    <div className="flex items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() => void loadAdminData(true)}
+                        className="inline-flex min-h-[40px] items-center gap-1.5 rounded-[10px] border border-[var(--border-hairline)] px-3 text-xs font-semibold text-[var(--text-primary)] hover:bg-[var(--surface-subtle)] whitespace-nowrap"
+                      >
+                        <RefreshCw className="h-3.5 w-3.5" />
+                        <span>{lang === 'bn' ? 'রিফ্রেশ' : 'Refresh'}</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={handleExportCsv}
+                        className="btn-navy inline-flex min-h-[40px] items-center gap-2 px-4 text-xs whitespace-nowrap"
+                      >
+                        <Download className="h-3.5 w-3.5" />
+                        <span>{lang === 'bn' ? 'CSV এক্সপোর্ট' : 'Export CSV'}</span>
+                      </button>
+                    </div>
                   </div>
 
                   {/* Secondary Filters Row */}
@@ -1364,15 +1419,23 @@ export const AdminConsole: React.FC<AdminConsoleProps> = ({
                         type="button"
                         disabled={actionBusy}
                         onClick={() => handleBulkAction('verify')}
-                        className="btn-primary min-h-[36px] px-3 text-xs"
+                        className="btn-primary min-h-[36px] px-3 text-xs whitespace-nowrap"
                       >
-                        Verify Selected
+                        Approve / Verify Selected
+                      </button>
+                      <button
+                        type="button"
+                        disabled={actionBusy}
+                        onClick={() => handleBulkAction('waiting')}
+                        className="min-h-[36px] rounded-lg border border-amber-500/50 px-3 font-semibold text-amber-800 hover:bg-amber-500/10 whitespace-nowrap"
+                      >
+                        Mark Waiting
                       </button>
                       <button
                         type="button"
                         disabled={actionBusy}
                         onClick={() => handleBulkAction('reject')}
-                        className="min-h-[36px] rounded-lg border border-[var(--status-danger)] px-3 font-semibold text-[var(--status-danger)] hover:bg-[var(--status-danger)]/10"
+                        className="min-h-[36px] rounded-lg border border-[var(--status-danger)] px-3 font-semibold text-[var(--status-danger)] hover:bg-[var(--status-danger)]/10 whitespace-nowrap"
                       >
                         Reject Selected
                       </button>
@@ -1491,13 +1554,55 @@ export const AdminConsole: React.FC<AdminConsoleProps> = ({
                                 )}
                               </td>
                               <td className="px-4 py-3 text-right">
-                                <button
-                                  type="button"
-                                  onClick={() => handleOpenDetail(row.id)}
-                                  className="min-h-[34px] rounded-md border border-[var(--border-hairline)] px-3 font-semibold text-[var(--brand-primary)] hover:bg-[var(--surface-card)]"
-                                >
-                                  {lang === 'bn' ? 'বিস্তারিত / আসন' : 'Review & Seat'}
-                                </button>
+                                <div className="inline-flex items-center justify-end gap-1.5">
+                                  <button
+                                    type="button"
+                                    onClick={() => handleOpenDetail(row.id)}
+                                    className="inline-flex min-h-[34px] items-center gap-1 rounded-md border border-[var(--border-hairline)] px-2.5 text-[11px] font-semibold text-[var(--brand-primary)] hover:bg-[var(--surface-card)] whitespace-nowrap"
+                                  >
+                                    <Eye className="h-3 w-3" />
+                                    <span>{lang === 'bn' ? 'বিস্তারিত' : 'Details'}</span>
+                                  </button>
+                                  <button
+                                    type="button"
+                                    disabled={actionBusy || row.status === 'verified'}
+                                    onClick={() =>
+                                      void handleUpdateAppStatus(row.id, 'verified', 'approved', {
+                                        fromModal: false,
+                                      })
+                                    }
+                                    className="min-h-[34px] rounded-md border border-[var(--status-success)]/40 px-2 text-[11px] font-semibold text-[var(--status-success)] hover:bg-[var(--status-success)]/10 disabled:opacity-45 whitespace-nowrap"
+                                  >
+                                    {lang === 'bn' ? 'অনুমোদন' : 'Approve'}
+                                  </button>
+                                  <button
+                                    type="button"
+                                    disabled={actionBusy || row.status === 'submitted_pending'}
+                                    onClick={() =>
+                                      void handleUpdateAppStatus(
+                                        row.id,
+                                        'submitted_pending',
+                                        'verifying',
+                                        { fromModal: false }
+                                      )
+                                    }
+                                    className="min-h-[34px] rounded-md border border-amber-500/40 px-2 text-[11px] font-semibold text-amber-700 hover:bg-amber-500/10 disabled:opacity-45 whitespace-nowrap"
+                                  >
+                                    {lang === 'bn' ? 'অপেক্ষমাণ' : 'Waiting'}
+                                  </button>
+                                  <button
+                                    type="button"
+                                    disabled={actionBusy || row.status === 'rejected'}
+                                    onClick={() =>
+                                      void handleUpdateAppStatus(row.id, 'rejected', 'rejected', {
+                                        fromModal: false,
+                                      })
+                                    }
+                                    className="min-h-[34px] rounded-md border border-[var(--status-danger)]/40 px-2 text-[11px] font-semibold text-[var(--status-danger)] hover:bg-[var(--status-danger)]/10 disabled:opacity-45 whitespace-nowrap"
+                                  >
+                                    {lang === 'bn' ? 'বাতিল' : 'Reject'}
+                                  </button>
+                                </div>
                               </td>
                             </tr>
                           );
@@ -2807,14 +2912,16 @@ export const AdminConsole: React.FC<AdminConsoleProps> = ({
                 />
               </div>
 
-              <div className="flex flex-wrap justify-end gap-2.5 border-t border-[var(--border-hairline)] pt-4">
+              <div className="flex flex-wrap justify-end gap-2 border-t border-[var(--border-hairline)] pt-4">
                 <button
                   type="button"
                   disabled={actionBusy}
                   onClick={() =>
-                    handleUpdateAppStatus(detailApp.application.id, 'rejected', 'rejected')
+                    handleUpdateAppStatus(detailApp.application.id, 'rejected', 'rejected', {
+                      fromModal: true,
+                    })
                   }
-                  className="inline-flex min-h-[42px] items-center gap-1.5 rounded-[10px] border border-[var(--status-danger)] px-4 text-xs font-semibold text-[var(--status-danger)] hover:bg-[var(--status-danger)]/10"
+                  className="inline-flex min-h-[42px] items-center gap-1.5 rounded-[10px] border border-[var(--status-danger)] px-4 text-xs font-semibold text-[var(--status-danger)] hover:bg-[var(--status-danger)]/10 whitespace-nowrap"
                 >
                   <XCircle className="h-4 w-4" />
                   <span>Reject Application</span>
@@ -2822,8 +2929,28 @@ export const AdminConsole: React.FC<AdminConsoleProps> = ({
                 <button
                   type="button"
                   disabled={actionBusy}
-                  onClick={() => handleUpdateAppStatus(detailApp.application.id)}
-                  className="inline-flex min-h-[42px] items-center gap-1.5 rounded-[10px] border border-[var(--border-hairline)] px-4 text-xs font-semibold text-[var(--text-primary)] hover:bg-[var(--surface-subtle)]"
+                  onClick={() =>
+                    handleUpdateAppStatus(
+                      detailApp.application.id,
+                      'submitted_pending',
+                      'verifying',
+                      { fromModal: true }
+                    )
+                  }
+                  className="inline-flex min-h-[42px] items-center gap-1.5 rounded-[10px] border border-amber-500/50 px-4 text-xs font-semibold text-amber-800 hover:bg-amber-500/10 whitespace-nowrap"
+                >
+                  <Clock className="h-4 w-4" />
+                  <span>Mark Waiting</span>
+                </button>
+                <button
+                  type="button"
+                  disabled={actionBusy}
+                  onClick={() =>
+                    handleUpdateAppStatus(detailApp.application.id, undefined, undefined, {
+                      fromModal: true,
+                    })
+                  }
+                  className="inline-flex min-h-[42px] items-center gap-1.5 rounded-[10px] border border-[var(--border-hairline)] px-4 text-xs font-semibold text-[var(--text-primary)] hover:bg-[var(--surface-subtle)] whitespace-nowrap"
                 >
                   <CalendarClock className="h-4 w-4 text-[var(--brand-primary)]" />
                   <span>Save Seat & Notes Only</span>
@@ -2832,9 +2959,11 @@ export const AdminConsole: React.FC<AdminConsoleProps> = ({
                   type="button"
                   disabled={actionBusy}
                   onClick={() =>
-                    handleUpdateAppStatus(detailApp.application.id, 'verified', 'approved')
+                    handleUpdateAppStatus(detailApp.application.id, 'verified', 'approved', {
+                      fromModal: true,
+                    })
                   }
-                  className="btn-primary inline-flex min-h-[42px] items-center gap-1.5 px-5 text-xs"
+                  className="btn-primary inline-flex min-h-[42px] items-center gap-1.5 px-5 text-xs whitespace-nowrap"
                 >
                   <CheckCircle2 className="h-4 w-4" />
                   <span>Verify Payment, Save Seat & Approve</span>
