@@ -15,6 +15,7 @@ import {
   LogOut,
   MapPin,
   Plus,
+  RefreshCw,
   Search,
   Settings,
   Trash2,
@@ -23,10 +24,12 @@ import {
   Wallet,
   X,
   XCircle,
+  ZoomIn,
 } from 'lucide-react';
 import { copy } from '../shared/i18n';
 import type {
   ApplicationRecord,
+  CircularStatus,
   CustomFieldConfig,
   JobPost,
   Lang,
@@ -74,6 +77,7 @@ interface JobFormState {
   salaryRangeEn: string;
   vacancies: number;
   deadlineDate: string;
+  circularStatus: CircularStatus;
 }
 
 const makeDefaultJobForm = (): JobFormState => ({
@@ -94,6 +98,7 @@ const makeDefaultJobForm = (): JobFormState => ({
   salaryRangeEn: 'Negotiable',
   vacancies: 10,
   deadlineDate: new Date(Date.now() + 21 * 86400000).toISOString().slice(0, 10),
+  circularStatus: 'active',
 });
 
 export const AdminConsole: React.FC<AdminConsoleProps> = ({
@@ -133,11 +138,19 @@ export const AdminConsole: React.FC<AdminConsoleProps> = ({
   const [bulkFeedback, setBulkFeedback] = useState<string | null>(null);
   const [mongoDialogOpen, setMongoDialogOpen] = useState(false);
   const [mongoStatus, setMongoStatus] = useState<MongoIntegrationStatus | null>(null);
+  const [mongoSyncBusy, setMongoSyncBusy] = useState(false);
+  const [mongoSyncFeedback, setMongoSyncFeedback] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
 
   // Detail modal
   const [detailApp, setDetailApp] = useState<{
     application: ApplicationRecord;
     documents: Array<{ id: number; docType: string; fileName: string; mimeType: string; dataUri: string }>;
+  } | null>(null);
+  const [previewDoc, setPreviewDoc] = useState<{
+    label: string;
+    mimeType: string;
+    dataUri: string;
+    fileName: string;
   } | null>(null);
   const [adminNotesInput, setAdminNotesInput] = useState('');
   const [examSeatPlanInput, setExamSeatPlanInput] = useState('');
@@ -546,6 +559,7 @@ export const AdminConsole: React.FC<AdminConsoleProps> = ({
       salaryRangeEn: job.salaryRangeEn,
       vacancies: job.vacancies,
       deadlineDate: job.deadlineDate,
+      circularStatus: job.circularStatus || (job.isActive ? 'active' : 'paused'),
     });
     setJobModalOpen(true);
   };
@@ -560,7 +574,12 @@ export const AdminConsole: React.FC<AdminConsoleProps> = ({
       const url = isEdit
         ? `/api/admin/jobs/${jobForm.id}`
         : `/api/admin/tenants/${currentTenant.id}/jobs`;
-      const payload = { ...jobForm, vacancies: Number(jobForm.vacancies), isActive: true };
+      const payload = {
+        ...jobForm,
+        vacancies: Number(jobForm.vacancies),
+        circularStatus: jobForm.circularStatus,
+        isActive: jobForm.circularStatus === 'active',
+      };
       const res = await fetch(url, {
         method: isEdit ? 'PATCH' : 'POST',
         headers: {
@@ -582,17 +601,57 @@ export const AdminConsole: React.FC<AdminConsoleProps> = ({
     }
   };
 
-  const handleToggleJobActive = async (job: JobPost) => {
-    await fetch(`/api/admin/jobs/${job.id}`, {
-      method: 'PATCH',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${token}`,
-      },
-      body: JSON.stringify({ isActive: !job.isActive }),
-    });
-    await loadAdminData();
-    await onTenantsUpdated();
+  const handleSetJobStatus = async (job: JobPost, nextStatus: CircularStatus) => {
+    setActionBusy(true);
+    try {
+      await fetch(`/api/admin/jobs/${job.id}`, {
+        method: 'PATCH',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({
+          circularStatus: nextStatus,
+          isActive: nextStatus === 'active',
+        }),
+      });
+      await loadAdminData();
+      await onTenantsUpdated();
+    } finally {
+      setActionBusy(false);
+    }
+  };
+
+  const handleQuickSyncMongo = async () => {
+    if (!selectedTenantId) return;
+    setMongoSyncBusy(true);
+    setMongoSyncFeedback(null);
+    try {
+      const res = await fetch('/api/admin/integrations/mongodb/sync', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({ tenantId: selectedTenantId }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        setMongoSyncFeedback({ type: 'err', text: data.error || 'MongoDB sync failed.' });
+      } else {
+        if (data.integration) setMongoStatus(data.integration);
+        const s = data.syncStats;
+        setMongoSyncFeedback({
+          type: 'ok',
+          text:
+            lang === 'bn'
+              ? `MongoDB সিঙ্ক সম্পন্ন (${s?.jobsSynced ?? 0} সার্কুলার, ${s?.applicationsSynced ?? 0} আবেদন)।`
+              : `Synced to MongoDB (${s?.jobsSynced ?? 0} circulars, ${s?.applicationsSynced ?? 0} applications).`,
+        });
+      }
+    } finally {
+      setMongoSyncBusy(false);
+    }
   };
 
   const handleDeleteJob = async (job: JobPost) => {
@@ -761,6 +820,33 @@ export const AdminConsole: React.FC<AdminConsoleProps> = ({
 
         {/* Main Viewport */}
         <main className="space-y-6 lg:col-span-9">
+          {mongoStatus && mongoStatus.persistent === false && (
+            <div className="card-surface flex flex-wrap items-center justify-between gap-3 border-amber-500/40 bg-amber-500/10 p-4 text-xs text-amber-950">
+              <div className="flex items-start gap-2.5">
+                <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-700" />
+                <div>
+                  <p className="font-bold text-amber-900">
+                    {lang === 'bn'
+                      ? 'সতর্কতা: স্থায়ী ডাটাবেস Environment Variable (MONGODB_URI) এখনো সেট করা হয়নি'
+                      : 'Warning: Persistent MONGODB_URI Environment Variable Not Detected'}
+                  </p>
+                  <p className="mt-0.5 text-amber-900/90">
+                    {lang === 'bn'
+                      ? 'Netlify-তে ৫–১০ মিনিট পর ডাটা রিসেট বন্ধ করতে Site configuration → Environment variables-এ MONGODB_URI সেট করে Redeploy দিন।'
+                      : 'To prevent 5–10 minute serverless resets on Netlify, set MONGODB_URI in Netlify Environment Variables and redeploy.'}
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setMongoDialogOpen(true)}
+                className="min-h-[36px] rounded-lg border border-amber-700/40 bg-white px-3 text-xs font-bold text-amber-900 hover:bg-amber-50"
+              >
+                {lang === 'bn' ? 'সেটআপ গাইড দেখুন' : 'View Setup Guide'}
+              </button>
+            </div>
+          )}
+
           {/* TAB 1: RICH ANALYTICS & INSIGHTS */}
           {activeTab === 'analytics' && dashboard && (
             <div className="space-y-6">
@@ -1920,55 +2006,83 @@ export const AdminConsole: React.FC<AdminConsoleProps> = ({
           )}
 
           {activeTab === 'settings' && (
-            <div className="card-surface flex flex-wrap items-center justify-between gap-4 p-6">
-              <div className="flex items-center gap-3.5">
-                <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-[#00684A] text-white">
-                  <Database className="h-5 w-5" />
+            <div className="card-surface space-y-3 p-6">
+              <div className="flex flex-wrap items-center justify-between gap-4">
+                <div className="flex items-center gap-3.5">
+                  <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-[#00684A] text-white">
+                    <Database className="h-5 w-5" />
+                  </div>
+                  <div>
+                    <h3 className="text-sm font-bold text-[var(--text-primary)]">
+                      {lang === 'bn'
+                        ? 'MongoDB Atlas ডাটাবেস কানেকশন ও ব্যাকআপ সিঙ্ক'
+                        : 'MongoDB Atlas Database Connection & Auto-Sync'}
+                    </h3>
+                    <p className="text-xs text-[var(--text-muted)]">
+                      {mongoStatus?.configured
+                        ? `${mongoStatus.maskedUri} · DB: ${mongoStatus.databaseName}`
+                        : lang === 'bn'
+                        ? 'এই প্রতিষ্ঠানের সার্কুলার ও আবেদনকারীর ডাটা সরাসরি আপনার MongoDB Atlas ক্লাস্টারে কানেক্ট ও সিঙ্ক করুন।'
+                        : 'Connect your MongoDB Atlas URI to mirror this organization’s circulars & applicants.'}
+                    </p>
+                  </div>
                 </div>
-                <div>
-                  <h3 className="text-sm font-bold text-[var(--text-primary)]">
-                    {lang === 'bn'
-                      ? 'MongoDB Atlas ডাটাবেস কানেকশন ও ব্যাকআপ সিঙ্ক'
-                      : 'MongoDB Atlas Database Connection & Auto-Sync'}
-                  </h3>
-                  <p className="text-xs text-[var(--text-muted)]">
-                    {mongoStatus?.configured
-                      ? `${mongoStatus.maskedUri} · DB: ${mongoStatus.databaseName}`
-                      : lang === 'bn'
-                      ? 'এই প্রতিষ্ঠানের সার্কুলার ও আবেদনকারীর ডাটা সরাসরি আপনার MongoDB Atlas ক্লাস্টারে কানেক্ট ও সিঙ্ক করুন।'
-                      : 'Connect your MongoDB Atlas URI to mirror this organization’s circulars & applicants.'}
-                  </p>
+                <div className="flex flex-wrap items-center gap-2">
+                  {mongoStatus?.configured && (
+                    <button
+                      type="button"
+                      disabled={mongoSyncBusy}
+                      onClick={handleQuickSyncMongo}
+                      className="inline-flex min-h-[42px] items-center gap-1.5 rounded-[10px] border border-[#00684A] px-3.5 text-xs font-bold text-[#00684A] hover:bg-[#00684A]/10 disabled:opacity-50 whitespace-nowrap"
+                    >
+                      <RefreshCw className={`h-3.5 w-3.5 ${mongoSyncBusy ? 'animate-spin' : ''}`} />
+                      <span>{lang === 'bn' ? '১-ক্লিক সিঙ্ক' : 'Sync Now'}</span>
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => setMongoDialogOpen(true)}
+                    className="inline-flex min-h-[42px] items-center gap-2 rounded-[10px] bg-[#00684A] px-4 text-xs font-bold text-white hover:opacity-95 whitespace-nowrap"
+                  >
+                    <Database className="h-3.5 w-3.5" />
+                    <span>
+                      {mongoStatus?.configured
+                        ? lang === 'bn'
+                          ? 'MongoDB সেটিংস ও সিঙ্ক'
+                          : 'Manage MongoDB & Sync'
+                        : lang === 'bn'
+                        ? 'MongoDB কানেক্ট করুন'
+                        : 'Connect MongoDB'}
+                    </span>
+                  </button>
                 </div>
               </div>
-              <button
-                type="button"
-                onClick={() => setMongoDialogOpen(true)}
-                className="inline-flex min-h-[42px] items-center gap-2 rounded-[10px] bg-[#00684A] px-4 text-xs font-bold text-white hover:opacity-95 whitespace-nowrap"
-              >
-                <Database className="h-3.5 w-3.5" />
-                <span>
-                  {mongoStatus?.configured
-                    ? lang === 'bn'
-                      ? 'MongoDB সেটিংস ও সিঙ্ক'
-                      : 'Manage MongoDB & Sync'
-                    : lang === 'bn'
-                    ? 'MongoDB কানেক্ট করুন'
-                    : 'Connect MongoDB'}
-                </span>
-              </button>
+              {mongoSyncFeedback && (
+                <p
+                  className={`rounded-lg px-3 py-2 text-xs font-semibold ${
+                    mongoSyncFeedback.type === 'ok'
+                      ? 'bg-[#00684A]/10 text-[#00684A]'
+                      : 'bg-[var(--status-danger)]/10 text-[var(--status-danger)]'
+                  }`}
+                >
+                  {mongoSyncFeedback.text}
+                </p>
+              )}
             </div>
           )}
 
-          {/* TAB 4: JOB CIRCULARS (Create, Edit, Toggle, Delete) */}
+          {/* TAB 4: JOB CIRCULARS (Unlimited, 3-State Status, Create/Edit/Delete) */}
           {activeTab === 'jobs' && (
             <div className="space-y-4">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div>
                   <h2 className="text-lg font-bold text-[var(--text-primary)]">
-                    {lang === 'bn' ? 'সার্কুলার ও পদের তালিকা' : 'Job Circulars & Positions'}
+                    {lang === 'bn' ? 'সার্কুলার ও পদের তালিকা' : 'Job Circulars & Positions'} ({tenantJobs.length})
                   </h2>
                   <p className="text-xs text-[var(--text-muted)]">
-                    Create, edit, pause, or archive open recruitment circulars for this portal.
+                    {lang === 'bn'
+                      ? 'আনলিমিটেড সার্কুলার তৈরি করুন এবং প্রতিটি সার্কুলার Active, Paused বা Inactive হিসেবে নিয়ন্ত্রণ করুন।'
+                      : 'Add unlimited circulars and control visibility with 3 states: Active (public), Paused (temporarily hidden), or Inactive (archived).'}
                   </p>
                 </div>
                 <button
@@ -1991,6 +2105,8 @@ export const AdminConsole: React.FC<AdminConsoleProps> = ({
                     const posStat = (dashboard?.positionBreakdown || []).find(
                       (p: any) => p.jobId === j.id
                     );
+                    const cStatus: CircularStatus =
+                      j.circularStatus || (j.isActive ? 'active' : 'paused');
                     return (
                       <div key={j.id} className="flex flex-wrap items-center justify-between gap-4 p-4">
                         <div className="min-w-0 flex-1">
@@ -2024,30 +2140,42 @@ export const AdminConsole: React.FC<AdminConsoleProps> = ({
                             )}
                           </p>
                         </div>
-                        <div className="flex items-center gap-2">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <div className="inline-flex overflow-hidden rounded-lg border border-[var(--border-hairline)] bg-[var(--surface-subtle)] p-0.5">
+                            {(
+                              [
+                                { id: 'active', label: 'Active', activeCls: 'bg-[var(--status-success)] text-white' },
+                                { id: 'paused', label: 'Paused', activeCls: 'bg-amber-600 text-white' },
+                                { id: 'inactive', label: 'Inactive', activeCls: 'bg-slate-600 text-white' },
+                              ] as const
+                            ).map((st) => (
+                              <button
+                                key={st.id}
+                                type="button"
+                                disabled={actionBusy}
+                                onClick={() => handleSetJobStatus(j, st.id)}
+                                className={`min-h-[32px] rounded-md px-2.5 text-[11px] font-semibold transition-colors ${
+                                  cStatus === st.id
+                                    ? st.activeCls
+                                    : 'text-[var(--text-secondary)] hover:bg-[var(--surface-card)]'
+                                }`}
+                              >
+                                {st.label}
+                              </button>
+                            ))}
+                          </div>
                           <button
                             type="button"
                             onClick={() => openEditJobModal(j)}
-                            className="inline-flex min-h-[38px] items-center gap-1.5 rounded-lg border border-[var(--border-hairline)] px-3 text-xs font-semibold text-[var(--text-primary)] hover:bg-[var(--surface-subtle)]"
+                            className="inline-flex min-h-[36px] items-center gap-1.5 rounded-lg border border-[var(--border-hairline)] px-3 text-xs font-semibold text-[var(--text-primary)] hover:bg-[var(--surface-subtle)]"
                           >
                             <Edit3 className="h-3.5 w-3.5" />
                             <span>Edit</span>
                           </button>
                           <button
                             type="button"
-                            onClick={() => handleToggleJobActive(j)}
-                            className={`min-h-[38px] rounded-lg px-3 text-xs font-semibold ${
-                              j.isActive
-                                ? 'bg-[var(--status-success)]/10 text-[var(--status-success)]'
-                                : 'bg-[var(--surface-subtle)] text-[var(--text-muted)]'
-                            }`}
-                          >
-                            {j.isActive ? 'Active' : 'Paused'}
-                          </button>
-                          <button
-                            type="button"
                             onClick={() => handleDeleteJob(j)}
-                            className="min-h-[38px] rounded-lg border border-[var(--border-hairline)] px-2.5 text-xs text-[var(--status-danger)] hover:bg-[var(--status-danger)]/10"
+                            className="min-h-[36px] rounded-lg border border-[var(--border-hairline)] px-2.5 text-xs text-[var(--status-danger)] hover:bg-[var(--status-danger)]/10"
                             aria-label={`Delete ${j.code}`}
                           >
                             <Trash2 className="h-3.5 w-3.5" />
@@ -2090,7 +2218,7 @@ export const AdminConsole: React.FC<AdminConsoleProps> = ({
                   {jobError}
                 </p>
               )}
-              <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-4">
                 <input
                   type="text"
                   required
@@ -2115,6 +2243,17 @@ export const AdminConsole: React.FC<AdminConsoleProps> = ({
                   onChange={(e) => setJobForm({ ...jobForm, deadlineDate: e.target.value })}
                   className="min-h-[42px] rounded-lg border border-[var(--border-hairline)] px-3 font-mono-tabular text-sm"
                 />
+                <select
+                  value={jobForm.circularStatus}
+                  onChange={(e) =>
+                    setJobForm({ ...jobForm, circularStatus: e.target.value as CircularStatus })
+                  }
+                  className="min-h-[42px] rounded-lg border border-[var(--border-hairline)] bg-[var(--surface-card)] px-3 text-sm font-semibold"
+                >
+                  <option value="active">Status: Active</option>
+                  <option value="paused">Status: Paused</option>
+                  <option value="inactive">Status: Inactive</option>
+                </select>
               </div>
 
               <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
@@ -2383,44 +2522,137 @@ export const AdminConsole: React.FC<AdminConsoleProps> = ({
                 </div>
               )}
 
-              {/* Decrypted Documents (including Photo & Signature) */}
+              {/* Decrypted Documents (All Uploaded Docs with Image/PDF Preview + Zoom) */}
               {detailApp.documents.length > 0 && (
                 <div>
                   <p className="mb-2 text-xs font-bold text-[var(--text-primary)]">
-                    AES-256 Decrypted Applicant Documents
+                    AES-256 Decrypted Applicant Documents ({detailApp.documents.length})
                   </p>
                   <div className="grid grid-cols-2 gap-3 sm:grid-cols-3">
-                    {detailApp.documents.map((doc) => (
-                      <div
-                        key={doc.id}
-                        className="rounded-lg border border-[var(--border-hairline)] p-2.5 text-xs"
-                      >
-                        <p className="font-bold uppercase text-[var(--brand-primary)]">
-                          {doc.docType}
-                        </p>
-                        <p className="truncate text-[11px] text-[var(--text-muted)]">
-                          {doc.fileName}
-                        </p>
-                        {doc.mimeType.startsWith('image/') && doc.dataUri ? (
-                          <img
-                            src={doc.dataUri}
-                            alt={doc.fileName}
-                            className={`mt-2 w-full rounded object-contain ${
-                              doc.docType === 'signature' ? 'h-14 bg-white p-1' : 'h-24 object-cover'
-                            }`}
-                          />
-                        ) : doc.dataUri ? (
-                          <a
-                            href={doc.dataUri}
-                            download={doc.fileName}
-                            className="mt-2 inline-flex items-center gap-1 font-semibold text-[var(--brand-primary)] underline"
-                          >
-                            <FileText className="h-3.5 w-3.5" />
-                            Download File
-                          </a>
-                        ) : null}
+                    {detailApp.documents.map((doc) => {
+                      const docLabels: Record<string, string> = {
+                        photo: 'Passport Photo',
+                        signature: 'Signature',
+                        nid: 'National ID (NID)',
+                        nid_front: 'NID — Front Side',
+                        nid_back: 'NID — Back Side',
+                        certificate: 'Academic Certificate',
+                        cv: 'CV / Resume',
+                      };
+                      const label = docLabels[doc.docType] || doc.docType;
+                      const isImg =
+                        doc.mimeType.startsWith('image/') ||
+                        doc.dataUri.startsWith('data:image/');
+                      return (
+                        <div
+                          key={doc.id}
+                          className="flex flex-col justify-between rounded-lg border border-[var(--border-hairline)] p-2.5 text-xs"
+                        >
+                          <div>
+                            <p className="font-bold text-[var(--brand-primary)]">{label}</p>
+                            <p className="truncate text-[11px] text-[var(--text-muted)]">
+                              {doc.fileName}
+                            </p>
+                            {isImg && doc.dataUri ? (
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setPreviewDoc({
+                                    label,
+                                    mimeType: doc.mimeType,
+                                    dataUri: doc.dataUri,
+                                    fileName: doc.fileName,
+                                  })
+                                }
+                                className="group relative mt-2 block w-full overflow-hidden rounded border border-[var(--border-hairline)] bg-white"
+                              >
+                                <img
+                                  src={doc.dataUri}
+                                  alt={doc.fileName}
+                                  className={`w-full object-contain ${
+                                    doc.docType === 'signature'
+                                      ? 'h-16 p-1'
+                                      : doc.docType === 'photo'
+                                      ? 'h-28 object-cover'
+                                      : 'h-28 p-1'
+                                  }`}
+                                />
+                                <span className="absolute right-1.5 bottom-1.5 inline-flex items-center gap-1 rounded bg-black/70 px-1.5 py-0.5 text-[10px] font-semibold text-white">
+                                  <ZoomIn className="h-3 w-3" />
+                                  Zoom
+                                </span>
+                              </button>
+                            ) : doc.dataUri ? (
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setPreviewDoc({
+                                    label,
+                                    mimeType: doc.mimeType,
+                                    dataUri: doc.dataUri,
+                                    fileName: doc.fileName,
+                                  })
+                                }
+                                className="mt-2 inline-flex min-h-[34px] items-center gap-1.5 rounded border border-[var(--border-hairline)] bg-[var(--surface-subtle)] px-2.5 font-semibold text-[var(--brand-primary)] hover:bg-[var(--border-hairline)]"
+                              >
+                                <FileText className="h-3.5 w-3.5" />
+                                <span>Preview PDF</span>
+                              </button>
+                            ) : null}
+                          </div>
+                          {doc.dataUri && (
+                            <a
+                              href={doc.dataUri}
+                              download={doc.fileName}
+                              className="mt-2 inline-flex items-center gap-1 text-[11px] font-semibold text-[var(--text-secondary)] hover:text-[var(--brand-primary)]"
+                            >
+                              <Download className="h-3 w-3" />
+                              <span>Download</span>
+                            </a>
+                          )}
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
+
+              {previewDoc && (
+                <div
+                  className="fixed inset-0 z-[60] flex items-center justify-center bg-black/75 p-4"
+                  role="dialog"
+                  aria-modal="true"
+                >
+                  <div className="card-surface flex max-h-[90vh] w-full max-w-3xl flex-col overflow-hidden p-4">
+                    <div className="flex items-center justify-between border-b border-[var(--border-hairline)] pb-3">
+                      <div>
+                        <p className="text-sm font-bold text-[var(--text-primary)]">{previewDoc.label}</p>
+                        <p className="text-xs text-[var(--text-muted)]">{previewDoc.fileName}</p>
                       </div>
-                    ))}
+                      <button
+                        type="button"
+                        onClick={() => setPreviewDoc(null)}
+                        className="min-h-[36px] min-w-[36px] rounded-lg p-1.5 text-[var(--text-muted)] hover:bg-[var(--surface-subtle)]"
+                      >
+                        <X className="h-5 w-5" />
+                      </button>
+                    </div>
+                    <div className="mt-3 flex-1 overflow-auto rounded-lg bg-[var(--surface-subtle)] p-2">
+                      {previewDoc.mimeType.startsWith('image/') ||
+                      previewDoc.dataUri.startsWith('data:image/') ? (
+                        <img
+                          src={previewDoc.dataUri}
+                          alt={previewDoc.fileName}
+                          className="mx-auto max-h-[70vh] w-auto rounded object-contain"
+                        />
+                      ) : (
+                        <iframe
+                          src={previewDoc.dataUri}
+                          title={previewDoc.fileName}
+                          className="h-[70vh] w-full rounded bg-white"
+                        />
+                      )}
+                    </div>
                   </div>
                 </div>
               )}

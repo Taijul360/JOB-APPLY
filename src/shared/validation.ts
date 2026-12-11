@@ -45,8 +45,8 @@ export const step2Schema = z.object({
 });
 
 export const step3Schema = z.object({
-  education: z.array(educationEntrySchema).min(1, 'Add at least one education record').max(8),
-  experience: z.array(experienceEntrySchema).max(10).default([]),
+  education: z.array(educationEntrySchema).min(1, 'Add at least one education record').max(20),
+  experience: z.array(experienceEntrySchema).max(20).default([]),
 });
 
 export const paymentSchema = z.object({
@@ -112,6 +112,7 @@ export const tenantSettingsSchema = z.object({
     requireExperience: z.boolean(),
     poweredByEnabled: z.boolean().optional().default(true),
     poweredByText: z.string().trim().max(80).optional().default(''),
+    jobStatuses: z.record(z.string(), z.enum(['active', 'paused', 'inactive'])).optional(),
   }),
 });
 
@@ -177,6 +178,7 @@ export const jobPostSchema = z.object({
   vacancies: z.number().int().min(1).max(5000),
   deadlineDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
   isActive: z.boolean().default(true),
+  circularStatus: z.enum(['active', 'paused', 'inactive']).optional(),
 });
 
 export const jobPostUpdateSchema = jobPostSchema.partial();

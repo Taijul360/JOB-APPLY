@@ -49,6 +49,8 @@ const IDLE_TIMEOUT_MS = 30 * 60 * 1000;
 declare global {
   var _standaloneMongoClient: MongoClient | undefined;
   var _standaloneMongoUri: string | undefined;
+  var _runtimeUiMongoUri: string | undefined;
+  var _runtimeUiMongoDbName: string | undefined;
   var _ephemeralStore:
     | {
         tenants: any[];
@@ -81,24 +83,38 @@ export function getEnvMongoUri(): string {
   return '';
 }
 
+export function getEffectiveMongoUri(): string {
+  return getEnvMongoUri() || global._runtimeUiMongoUri || '';
+}
+
 function getMongoDbName(): string {
-  return (process.env.MONGODB_DB_NAME || 'banglabank_recruitment').trim();
+  if (getEnvMongoUri()) {
+    return (process.env.MONGODB_DB_NAME || 'banglabank_recruitment').trim();
+  }
+  return (global._runtimeUiMongoDbName || process.env.MONGODB_DB_NAME || 'banglabank_recruitment').trim();
 }
 
 async function getMongoDb(): Promise<Db | null> {
-  const uri = getEnvMongoUri();
+  const uri = getEffectiveMongoUri();
   if (!uri) return null;
   if (global._standaloneMongoClient && global._standaloneMongoUri === uri) {
     return global._standaloneMongoClient.db(getMongoDbName());
   }
-  const client = new MongoClient(uri, {
-    serverSelectionTimeoutMS: 4500,
-    connectTimeoutMS: 4500,
-  });
-  await client.connect();
-  global._standaloneMongoClient = client;
-  global._standaloneMongoUri = uri;
-  return client.db(getMongoDbName());
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      const client = new MongoClient(uri, {
+        serverSelectionTimeoutMS: 8000,
+        connectTimeoutMS: 8000,
+      });
+      await client.connect();
+      global._standaloneMongoClient = client;
+      global._standaloneMongoUri = uri;
+      return client.db(getMongoDbName());
+    } catch (err) {
+      if (attempt === 1) throw err;
+    }
+  }
+  return null;
 }
 
 function buildInitialSeedData() {
@@ -464,20 +480,54 @@ function resolveScopedTenantIdForMongo(req: AuthRequest): number | null {
   return requested || null;
 }
 
+type CircularStatus = 'active' | 'paused' | 'inactive';
+
+function getTenantCustomFields(tenant: any): Record<string, any> {
+  try {
+    return JSON.parse(tenant?.customFieldsJson || '{}') || {};
+  } catch {
+    return {};
+  }
+}
+
+function resolveJobCircularStatus(job: any, tenant?: any): CircularStatus {
+  const cf = tenant ? getTenantCustomFields(tenant) : {};
+  const mapped = cf?.jobStatuses?.[String(job.id)];
+  if (mapped === 'active' || mapped === 'paused' || mapped === 'inactive') {
+    if (job.isActive && mapped !== 'active') return 'active';
+    return mapped;
+  }
+  return job.isActive ? 'active' : 'paused';
+}
+
+function decorateJobWithStatus(job: any, tenant?: any) {
+  const { _id: _, ...rest } = job;
+  return {
+    ...rest,
+    circularStatus: resolveJobCircularStatus(rest, tenant),
+  };
+}
+
 function buildStandaloneMongoStatus(
   row: any | null,
   scope: 'platform' | 'tenant',
-  tenantId: number | null
+  tenantId: number | null,
+  hasActiveMongoDb: boolean
 ) {
-  const envUri = scope === 'platform' ? getEnvMongoUri() : '';
+  const envUri = getEnvMongoUri();
+  const runtimeUri = !envUri ? global._runtimeUiMongoUri || '' : '';
+  const activeFallbackUri = envUri || runtimeUri;
+  const dbMode = hasActiveMongoDb || Boolean(activeFallbackUri) ? ('mongodb' as const) : ('ephemeral' as const);
+  const persistent = Boolean(envUri);
+
   if (!row) {
-    if (envUri) {
+    if (activeFallbackUri) {
       return {
         configured: true,
-        source: 'env' as const,
+        source: envUri ? ('env' as const) : ('database' as const),
         scope,
         tenantId,
-        maskedUri: maskMongoUri(envUri),
+        maskedUri: maskMongoUri(activeFallbackUri),
         databaseName: getMongoDbName(),
         collectionPrefix: '',
         autoSync: true,
@@ -486,6 +536,8 @@ function buildStandaloneMongoStatus(
         lastTestedAt: null,
         lastSyncedAt: null,
         lastSyncSummary: null,
+        dbMode,
+        persistent,
       };
     }
     return {
@@ -502,6 +554,8 @@ function buildStandaloneMongoStatus(
       lastTestedAt: null,
       lastSyncedAt: null,
       lastSyncSummary: null,
+      dbMode,
+      persistent,
     };
   }
   let summary = null;
@@ -526,6 +580,8 @@ function buildStandaloneMongoStatus(
     lastTestedAt: row.lastTestedAt || null,
     lastSyncedAt: row.lastSyncedAt || null,
     lastSyncSummary: summary,
+    dbMode: 'mongodb' as const,
+    persistent,
   };
 }
 
@@ -562,10 +618,38 @@ export function mountStandaloneRouter(app: Express) {
     return (tenantId ? all.filter((a) => a.tenantId === tenantId) : all).sort((a, b) => b.id - a.id);
   }
 
+  async function listDocuments(mongoDb: Db | null, applicationId?: number): Promise<any[]> {
+    if (mongoDb) {
+      const q = applicationId ? { applicationId } : {};
+      return mongoDb.collection('application_documents').find(q).toArray();
+    }
+    const all = getEphemeralStore().documents;
+    return applicationId ? all.filter((d) => d.applicationId === applicationId) : all;
+  }
+
+  async function setTenantJobCircularStatus(
+    mongoDb: Db | null,
+    tenantId: number,
+    jobId: number,
+    circularStatus: CircularStatus
+  ): Promise<void> {
+    const allTenants = await listTenants(mongoDb);
+    const tenant = allTenants.find((t) => t.id === tenantId);
+    if (!tenant) return;
+    const cf = getTenantCustomFields(tenant);
+    const jobStatuses = { ...(cf.jobStatuses || {}), [String(jobId)]: circularStatus };
+    const nextCf = JSON.stringify({ ...cf, jobStatuses });
+    if (mongoDb) {
+      await mongoDb.collection('tenants').updateOne({ id: tenantId }, { $set: { customFieldsJson: nextCf } });
+    } else {
+      tenant.customFieldsJson = nextCf;
+    }
+  }
+
   async function getDocDataUri(
     mongoDb: Db | null,
     applicationId: number,
-    docType: 'photo' | 'signature'
+    docType: string
   ): Promise<string | null> {
     const docs = mongoDb
       ? await mongoDb.collection('application_documents').find({ applicationId, docType }).toArray()
@@ -598,13 +682,19 @@ export function mountStandaloneRouter(app: Express) {
     const check = validateMongoUri(params.uri);
     if (!check.ok) throw new Error(check.error);
 
-    const [tenantRows, jobRows, appRows] = await Promise.all([
+    const [tenantRows, jobRows, appRows, allDocs] = await Promise.all([
       listTenants(params.sourceMongoDb).then((rows) =>
         params.tenantId ? rows.filter((t) => t.id === params.tenantId) : rows
       ),
       listJobs(params.sourceMongoDb, params.tenantId || undefined),
       listApplications(params.sourceMongoDb, params.tenantId || undefined),
+      listDocuments(params.sourceMongoDb),
     ]);
+
+    const appIdSet = new Set(appRows.map((a) => a.id));
+    const docRows = params.tenantId
+      ? allDocs.filter((d) => appIdSet.has(d.applicationId))
+      : allDocs;
 
     const prefix = (params.collectionPrefix || '').trim();
     const client = new MongoClient(check.uri, {
@@ -647,6 +737,17 @@ export function mountStandaloneRouter(app: Express) {
           }))
         );
       }
+      if (docRows.length > 0) {
+        await targetDb.collection(`${prefix}application_documents`).bulkWrite(
+          docRows.map(({ _id: _, ...d }) => ({
+            updateOne: {
+              filter: { id: d.id },
+              update: { $set: { ...d, syncedAt: new Date() } },
+              upsert: true,
+            },
+          }))
+        );
+      }
       return {
         tenantsSynced: tenantRows.length,
         jobsSynced: jobRows.length,
@@ -654,6 +755,42 @@ export function mountStandaloneRouter(app: Express) {
       };
     } finally {
       await client.close().catch(() => {});
+    }
+  }
+
+  async function runStandaloneAutoMirror(sourceMongoDb: Db | null, tenantId?: number | null) {
+    try {
+      const integrations = sourceMongoDb
+        ? await sourceMongoDb.collection('mongo_integrations').find({ autoSync: true, status: 'connected' }).toArray()
+        : getEphemeralStore().mongoIntegrations.filter((i) => i.autoSync && i.status === 'connected');
+
+      const targets = integrations.filter(
+        (i) =>
+          (i.scope === 'platform' && i.tenantId === null) ||
+          (tenantId && i.scope === 'tenant' && i.tenantId === tenantId)
+      );
+
+      for (const cfg of targets) {
+        const uri = tryDecryptDocumentPayload(cfg.encryptedUri);
+        if (!uri) continue;
+        // Skip redundant self-mirror if already reading & writing the exact same DB + no prefix
+        const isSamePrimary =
+          sourceMongoDb &&
+          uri === getEffectiveMongoUri() &&
+          cfg.databaseName === getMongoDbName() &&
+          !cfg.collectionPrefix;
+        if (isSamePrimary) continue;
+
+        await runStandaloneSyncToMongo({
+          sourceMongoDb,
+          uri,
+          databaseName: cfg.databaseName,
+          collectionPrefix: cfg.collectionPrefix,
+          tenantId: cfg.scope === 'tenant' ? cfg.tenantId : null,
+        }).catch(() => {});
+      }
+    } catch {
+      // background mirror should never break primary write
     }
   }
 
@@ -668,11 +805,13 @@ export function mountStandaloneRouter(app: Express) {
       const closure = checkTenantClosed(tenant);
       const jobs = closure.isClosed
         ? []
-        : (await listJobs(mongoDb, tenant.id)).filter((j) => j.isActive);
+        : (await listJobs(mongoDb, tenant.id))
+            .filter((j) => j.isActive)
+            .map((j) => decorateJobWithStatus(j, tenant));
 
       res.json({
         tenant: sanitizeTenant(tenant),
-        jobs: jobs.map(({ _id: _, ...rest }) => rest),
+        jobs,
         isClosed: closure.isClosed,
         closedReason: closure.closedReason,
       });
@@ -693,11 +832,13 @@ export function mountStandaloneRouter(app: Express) {
       const closure = checkTenantClosed(tenant);
       const jobs = closure.isClosed
         ? []
-        : (await listJobs(mongoDb, tenant.id)).filter((j) => j.isActive);
+        : (await listJobs(mongoDb, tenant.id))
+            .filter((j) => j.isActive)
+            .map((j) => decorateJobWithStatus(j, tenant));
 
       res.json({
         tenant: sanitizeTenant(tenant),
-        jobs: jobs.map(({ _id: _, ...rest }) => rest),
+        jobs,
         isClosed: closure.isClosed,
         closedReason: closure.closedReason,
       });
@@ -903,13 +1044,22 @@ export function mountStandaloneRouter(app: Express) {
       const { _id: _, ...cleanApp } = appRow;
       res.json({
         application: cleanApp,
-        documents: docs.map((d) => ({
-          id: d.id,
-          docType: d.docType,
-          fileName: d.fileName,
-          mimeType: d.mimeType,
-          fileSize: d.fileSize,
-        })),
+        documents: docs.map((d) => {
+          let dataUri = '';
+          try {
+            dataUri = `data:${d.mimeType};base64,${decryptDocumentPayload(d.encryptedData)}`;
+          } catch {
+            dataUri = '';
+          }
+          return {
+            id: d.id,
+            docType: d.docType,
+            fileName: d.fileName,
+            mimeType: d.mimeType,
+            fileSize: d.fileSize,
+            dataUri,
+          };
+        }),
         idleExpired,
       });
     } catch {
@@ -994,7 +1144,12 @@ export function mountStandaloneRouter(app: Express) {
           ? await mongoDb.collection('application_documents').find({ applicationId: existing.id }).toArray()
           : getEphemeralStore().documents.filter((d) => d.applicationId === existing.id);
         const uploaded = new Set(docs.map((d) => d.docType));
-        const missing = ['photo', 'signature', 'nid', 'certificate', 'cv'].filter((t) => !uploaded.has(t));
+        const missing = ['photo', 'signature', 'certificate', 'cv'].filter((t) => !uploaded.has(t));
+        const hasLegacyNid = uploaded.has('nid');
+        if (!hasLegacyNid) {
+          if (!uploaded.has('nid_front')) missing.push('nid_front');
+          if (!uploaded.has('nid_back')) missing.push('nid_back');
+        }
         if (missing.length > 0) {
           return res.status(400).json({ error: `Please upload all required documents: ${missing.join(', ')}` });
         }
@@ -1008,9 +1163,11 @@ export function mountStandaloneRouter(app: Express) {
         await mongoDb.collection('applications').updateOne({ id: existing.id }, { $set: updateFields });
         const updated = await mongoDb.collection('applications').findOne({ id: existing.id });
         const { _id: _, ...clean } = updated!;
+        void runStandaloneAutoMirror(mongoDb, existing.tenantId);
         return res.json({ application: clean });
       }
       Object.assign(existing, updateFields);
+      void runStandaloneAutoMirror(mongoDb, existing.tenantId);
       res.json({ application: existing });
     } catch {
       res.status(500).json({ error: 'Failed to save step.' });
@@ -1024,14 +1181,18 @@ export function mountStandaloneRouter(app: Express) {
       const { mongoDb } = await getCtx();
       const token = String(req.params.draftToken || '').trim();
       const { docType, fileName, mimeType, base64Data } = req.body || {};
-      if (!['photo', 'signature', 'nid', 'certificate', 'cv'].includes(docType)) {
+      if (!['photo', 'signature', 'nid', 'nid_front', 'nid_back', 'certificate', 'cv'].includes(docType)) {
         return res.status(400).json({ error: 'Invalid document type.' });
       }
+      const normalizedMime =
+        String(mimeType || '').toLowerCase() === 'image/jpg'
+          ? 'image/jpeg'
+          : String(mimeType || '').toLowerCase();
       const isImg = docType === 'photo' || docType === 'signature';
       const allowed = isImg
         ? ['image/jpeg', 'image/png', 'image/webp']
         : ['image/jpeg', 'image/png', 'image/webp', 'application/pdf'];
-      if (!allowed.includes(mimeType)) {
+      if (!allowed.includes(normalizedMime)) {
         return res.status(400).json({ error: 'Unsupported file format.' });
       }
       const appRow = mongoDb
@@ -1039,14 +1200,15 @@ export function mountStandaloneRouter(app: Express) {
         : getEphemeralStore().applications.find((a) => a.draftToken === token);
       if (!appRow) return res.status(404).json({ error: 'Draft not found.' });
 
-      const encrypted = encryptDocumentPayload(String(base64Data));
-      const rawBytes = Math.floor((String(base64Data).length * 3) / 4);
+      const cleanBase64 = String(base64Data || '').replace(/^data:[^;]+;base64,/, '');
+      const encrypted = encryptDocumentPayload(cleanBase64);
+      const rawBytes = Math.floor((cleanBase64.length * 3) / 4);
       const record = {
         id: Math.floor(Math.random() * 1_000_000_000),
         applicationId: appRow.id,
         docType,
         fileName: String(fileName || docType).slice(0, 120),
-        mimeType,
+        mimeType: normalizedMime,
         fileSize: rawBytes,
         encryptedData: encrypted,
         createdAt: new Date().toISOString(),
@@ -1061,6 +1223,8 @@ export function mountStandaloneRouter(app: Express) {
         s.documents.push(record);
       }
 
+      void runStandaloneAutoMirror(mongoDb, appRow.tenantId);
+
       res.json({
         document: {
           id: record.id,
@@ -1068,6 +1232,7 @@ export function mountStandaloneRouter(app: Express) {
           fileName: record.fileName,
           mimeType: record.mimeType,
           fileSize: record.fileSize,
+          dataUri: `data:${record.mimeType};base64,${cleanBase64}`,
         },
       });
     } catch {
@@ -1136,9 +1301,11 @@ export function mountStandaloneRouter(app: Express) {
         await mongoDb.collection('applications').updateOne({ id: existing.id }, { $set: patch });
         const updated = await mongoDb.collection('applications').findOne({ id: existing.id });
         const { _id: _, ...clean } = updated!;
+        void runStandaloneAutoMirror(mongoDb, existing.tenantId);
         return res.json({ application: clean });
       }
       Object.assign(existing, patch);
+      void runStandaloneAutoMirror(mongoDb, existing.tenantId);
       res.json({ application: existing });
     } catch {
       res.status(500).json({ error: 'Payment verification check failed.' });
@@ -1198,6 +1365,8 @@ export function mountStandaloneRouter(app: Express) {
           updatedAt: now,
         });
       }
+
+      void runStandaloneAutoMirror(mongoDb, existing.tenantId);
 
       res.json({ successToken, applicationCode });
     } catch {
@@ -1502,8 +1671,8 @@ export function mountStandaloneRouter(app: Express) {
     }
     res.json({
       tenant: sanitizeTenant(tenant),
-      jobs: jobs.map(({ _id: _, ...j }) => ({
-        ...j,
+      jobs: jobs.map((j) => ({
+        ...decorateJobWithStatus(j, tenant),
         applicantCount: apps.filter((a) => a.jobPostId === j.id).length,
       })),
       gateways,
@@ -1611,6 +1780,7 @@ export function mountStandaloneRouter(app: Express) {
       s.tenants.push(created);
       s.jobPosts.push(defaultJob);
     }
+    void runStandaloneAutoMirror(mongoDb, created.id);
     res.status(201).json({ tenant: sanitizeTenant(created) });
   });
 
@@ -1639,13 +1809,9 @@ export function mountStandaloneRouter(app: Express) {
     if (!existingRow) return res.status(404).json({ error: 'Organization not found.' });
 
     if (typeof poweredByEnabled === 'boolean' || typeof poweredByText === 'string') {
-      let existingCf: Record<string, any> = {};
-      try {
-        existingCf = JSON.parse(existingRow.customFieldsJson || '{}');
-      } catch {
-        existingCf = {};
-      }
+      const existingCf = getTenantCustomFields(existingRow);
       patch.customFieldsJson = JSON.stringify({
+        ...existingCf,
         requireFatherName: Boolean(existingCf.requireFatherName ?? true),
         requireMotherName: Boolean(existingCf.requireMotherName ?? true),
         requireAddress: Boolean(existingCf.requireAddress ?? true),
@@ -1665,6 +1831,7 @@ export function mountStandaloneRouter(app: Express) {
       await mongoDb.collection('tenants').updateOne({ id }, { $set: patch });
       const updated = await mongoDb.collection('tenants').findOne({ id });
       if (!updated) return res.status(404).json({ error: 'Organization not found.' });
+      void runStandaloneAutoMirror(mongoDb, id);
       return res.json({ tenant: sanitizeTenant(updated) });
     }
     const s = getEphemeralStore();
@@ -1672,6 +1839,7 @@ export function mountStandaloneRouter(app: Express) {
     const row = s.tenants.find((t) => t.id === id);
     if (!row) return res.status(404).json({ error: 'Organization not found.' });
     Object.assign(row, patch);
+    void runStandaloneAutoMirror(mongoDb, id);
     res.json({ tenant: sanitizeTenant(row) });
   });
 
@@ -1683,11 +1851,13 @@ export function mountStandaloneRouter(app: Express) {
     if (mongoDb) {
       await mongoDb.collection('tenants').updateOne({ id }, { $set: parsed.data });
       const updated = await mongoDb.collection('tenants').findOne({ id });
+      void runStandaloneAutoMirror(mongoDb, id);
       return res.json({ tenant: sanitizeTenant(updated!) });
     }
     const t = getEphemeralStore().tenants.find((x) => x.id === id);
     if (!t) return res.status(404).json({ error: 'Organization not found.' });
     Object.assign(t, parsed.data);
+    void runStandaloneAutoMirror(mongoDb, id);
     res.json({ tenant: sanitizeTenant(t) });
   });
 
@@ -1700,12 +1870,14 @@ export function mountStandaloneRouter(app: Express) {
         await mongoDb.collection('tenants').updateOne({ id }, { $set: { isActivePublic: true } });
         const t = await mongoDb.collection('tenants').findOne({ id });
         if (!t) return res.status(404).json({ error: 'Organization not found.' });
+        void runStandaloneAutoMirror(mongoDb, id);
         return res.json({ tenant: sanitizeTenant(t) });
       }
       const s = getEphemeralStore();
       s.tenants.forEach((t) => { t.isActivePublic = t.id === id; });
       const t = s.tenants.find((x) => x.id === id);
       if (!t) return res.status(404).json({ error: 'Organization not found.' });
+      void runStandaloneAutoMirror(mongoDb, id);
       res.json({ tenant: sanitizeTenant(t) });
     } catch {
       res.status(500).json({ error: 'Failed to switch active portal.' });
@@ -1734,6 +1906,76 @@ export function mountStandaloneRouter(app: Express) {
     res.json({ ok: true });
   });
 
+  // Super Admin Circular CRUD (for any organization)
+  app.post('/api/super-admin/tenants/:id/jobs', requireAuth, requireAdmin, requireSuperAdmin, async (req, res) => {
+    const { mongoDb } = await getCtx();
+    const tenantId = Number(req.params.id);
+    const parsed = jobPostSchema.safeParse(req.body);
+    if (!parsed.success) return res.status(400).json({ error: parsed.error.issues[0]?.message });
+    const statusChoice: CircularStatus =
+      parsed.data.circularStatus || (parsed.data.isActive === false ? 'paused' : 'active');
+    const { circularStatus: _omitCs, ...jobFields } = parsed.data;
+    const newId = await nextSequence(mongoDb, 'job_posts');
+    const created = { id: newId, tenantId, ...jobFields, isActive: statusChoice === 'active' };
+    if (mongoDb) {
+      await mongoDb.collection('job_posts').insertOne(created);
+    } else {
+      getEphemeralStore().jobPosts.push(created);
+    }
+    await setTenantJobCircularStatus(mongoDb, tenantId, newId, statusChoice);
+    void runStandaloneAutoMirror(mongoDb, tenantId);
+    res.status(201).json({ job: { ...created, circularStatus: statusChoice } });
+  });
+
+  app.patch('/api/super-admin/jobs/:id', requireAuth, requireAdmin, requireSuperAdmin, async (req, res) => {
+    const { mongoDb } = await getCtx();
+    const id = Number(req.params.id);
+    const parsed = jobPostUpdateSchema.safeParse(req.body);
+    if (!parsed.success) return res.status(400).json({ error: parsed.error.issues[0]?.message });
+    const allJobs = await listJobs(mongoDb);
+    const existing = allJobs.find((j) => j.id === id);
+    if (!existing) return res.status(404).json({ error: 'Circular not found.' });
+
+    const { circularStatus, ...restPatch } = parsed.data;
+    const nextPatch: Record<string, any> = { ...restPatch };
+    let resolvedStatus: CircularStatus | undefined = circularStatus;
+    if (circularStatus) {
+      nextPatch.isActive = circularStatus === 'active';
+    } else if (typeof parsed.data.isActive === 'boolean') {
+      resolvedStatus = parsed.data.isActive ? 'active' : 'paused';
+    }
+
+    if (mongoDb) {
+      await mongoDb.collection('job_posts').updateOne({ id }, { $set: nextPatch });
+      if (resolvedStatus) await setTenantJobCircularStatus(mongoDb, existing.tenantId, id, resolvedStatus);
+      const updated = await mongoDb.collection('job_posts').findOne({ id });
+      const tenant = (await listTenants(mongoDb)).find((t) => t.id === existing.tenantId);
+      void runStandaloneAutoMirror(mongoDb, existing.tenantId);
+      return res.json({ job: decorateJobWithStatus(updated, tenant) });
+    }
+    Object.assign(existing, nextPatch);
+    if (resolvedStatus) await setTenantJobCircularStatus(null, existing.tenantId, id, resolvedStatus);
+    const tenant = getEphemeralStore().tenants.find((t) => t.id === existing.tenantId);
+    void runStandaloneAutoMirror(null, existing.tenantId);
+    res.json({ job: decorateJobWithStatus(existing, tenant) });
+  });
+
+  app.delete('/api/super-admin/jobs/:id', requireAuth, requireAdmin, requireSuperAdmin, async (req, res) => {
+    const { mongoDb } = await getCtx();
+    const id = Number(req.params.id);
+    const allJobs = await listJobs(mongoDb);
+    const existing = allJobs.find((j) => j.id === id);
+    if (!existing) return res.status(404).json({ error: 'Circular not found.' });
+    if (mongoDb) {
+      await mongoDb.collection('job_posts').deleteOne({ id });
+    } else {
+      const s = getEphemeralStore();
+      s.jobPosts = s.jobPosts.filter((j) => j.id !== id);
+    }
+    void runStandaloneAutoMirror(mongoDb, existing.tenantId);
+    res.json({ ok: true });
+  });
+
   app.post('/api/super-admin/reset-demo', requireAuth, requireAdmin, requireSuperAdmin, async (_req, res) => {
     const { mongoDb } = await getCtx();
     const fresh = buildInitialSeedData();
@@ -1756,7 +1998,7 @@ export function mountStandaloneRouter(app: Express) {
   app.get('/api/super-admin/integrations/mongodb', requireAuth, requireAdmin, requireSuperAdmin, async (_req, res) => {
     const { mongoDb } = await getCtx();
     const row = await getStandaloneIntegrationRow(mongoDb, 'platform', null);
-    res.json({ integration: buildStandaloneMongoStatus(row, 'platform', null) });
+    res.json({ integration: buildStandaloneMongoStatus(row, 'platform', null, Boolean(mongoDb)) });
   });
 
   app.post('/api/super-admin/integrations/mongodb/test', requireAuth, requireAdmin, requireSuperAdmin, async (req, res) => {
@@ -1765,7 +2007,7 @@ export function mountStandaloneRouter(app: Express) {
     if (!parsed.success) return res.status(400).json({ error: parsed.error.issues[0]?.message });
     const row = await getStandaloneIntegrationRow(mongoDb, 'platform', null);
     const supplied = parsed.data.uri ? sanitizeMongoUriInput(parsed.data.uri) : '';
-    const uri = supplied || tryDecryptDocumentPayload(row?.encryptedUri) || getEnvMongoUri();
+    const uri = supplied || tryDecryptDocumentPayload(row?.encryptedUri) || getEffectiveMongoUri();
     if (!uri) return res.status(400).json({ error: 'Enter your MongoDB Atlas URI first.' });
     const result = await testMongoConnection(uri, parsed.data.databaseName);
     if (!result.ok) return res.status(400).json({ ok: false, error: result.error });
@@ -1779,13 +2021,19 @@ export function mountStandaloneRouter(app: Express) {
       if (!parsed.success) return res.status(400).json({ error: parsed.error.issues[0]?.message });
       const row = await getStandaloneIntegrationRow(mongoDb, 'platform', null);
       const supplied = parsed.data.uri ? sanitizeMongoUriInput(parsed.data.uri) : '';
-      const rawUri = supplied || tryDecryptDocumentPayload(row?.encryptedUri) || getEnvMongoUri();
+      const rawUri = supplied || tryDecryptDocumentPayload(row?.encryptedUri) || getEffectiveMongoUri();
       if (!rawUri) return res.status(400).json({ error: 'MongoDB Atlas connection URI is required.' });
       const uriCheck = validateMongoUri(rawUri);
       if (!uriCheck.ok) return res.status(400).json({ error: uriCheck.error });
       const uri = uriCheck.uri;
       const ping = await testMongoConnection(uri, parsed.data.databaseName);
       if (!ping.ok) return res.status(400).json({ error: ping.error });
+
+      // Promote URI to active runtime database immediately so container serves live MongoDB without reset while active
+      if (!getEnvMongoUri()) {
+        global._runtimeUiMongoUri = uri;
+        global._runtimeUiMongoDbName = parsed.data.databaseName;
+      }
 
       const now = new Date().toISOString();
       let syncStats: any = null;
@@ -1814,14 +2062,16 @@ export function mountStandaloneRouter(app: Express) {
         lastSyncSummary: syncStats ? JSON.stringify(syncStats) : row?.lastSyncSummary || null,
         updatedAt: now,
       };
-      if (mongoDb) {
-        await mongoDb.collection('mongo_integrations').updateOne({ scope: 'platform', tenantId: null }, { $set: savedDoc }, { upsert: true });
-      } else {
+      const targetDb = await getMongoDb().catch(() => mongoDb);
+      if (targetDb) {
+        await targetDb.collection('mongo_integrations').updateOne({ scope: 'platform', tenantId: null }, { $set: savedDoc }, { upsert: true });
+      }
+      if (!mongoDb) {
         const s = getEphemeralStore();
         s.mongoIntegrations = s.mongoIntegrations.filter((i) => !(i.scope === 'platform' && i.tenantId === null));
         s.mongoIntegrations.push(savedDoc);
       }
-      res.json({ integration: buildStandaloneMongoStatus(savedDoc, 'platform', null), latencyMs: ping.latencyMs, syncStats });
+      res.json({ integration: buildStandaloneMongoStatus(savedDoc, 'platform', null, Boolean(targetDb)), latencyMs: ping.latencyMs, syncStats });
     } catch (error) {
       res.status(500).json({ error: formatMongoError(error) });
     }
@@ -1831,39 +2081,44 @@ export function mountStandaloneRouter(app: Express) {
     try {
       const { mongoDb } = await getCtx();
       const row = await getStandaloneIntegrationRow(mongoDb, 'platform', null);
-      const uri = tryDecryptDocumentPayload(row?.encryptedUri) || getEnvMongoUri();
+      const uri = tryDecryptDocumentPayload(row?.encryptedUri) || getEffectiveMongoUri();
       if (!uri) return res.status(400).json({ error: 'MongoDB is not connected yet. Configure URI first.' });
+      const dbName = row?.databaseName || getMongoDbName();
       const syncStats = await runStandaloneSyncToMongo({
         sourceMongoDb: mongoDb,
         uri,
-        databaseName: row?.databaseName || getMongoDbName(),
+        databaseName: dbName,
         collectionPrefix: row?.collectionPrefix || '',
         tenantId: null,
       });
       const now = new Date().toISOString();
-      let updatedRow = row;
-      if (row) {
-        updatedRow = {
-          ...row,
-          status: 'connected',
-          lastError: null,
-          lastSyncedAt: now,
-          lastSyncSummary: JSON.stringify(syncStats),
-          updatedAt: now,
-        };
-        if (mongoDb) {
-          await mongoDb.collection('mongo_integrations').updateOne(
-            { scope: 'platform', tenantId: null },
-            { $set: { status: 'connected', lastError: null, lastSyncedAt: now, lastSyncSummary: JSON.stringify(syncStats), updatedAt: now } }
-          );
-        } else {
-          const s = getEphemeralStore();
-          s.mongoIntegrations = s.mongoIntegrations.map((i) =>
-            i.scope === 'platform' && i.tenantId === null ? updatedRow : i
-          );
-        }
+      const savedDoc = {
+        scope: 'platform',
+        tenantId: null,
+        encryptedUri: row?.encryptedUri || encryptDocumentPayload(uri),
+        maskedUri: row?.maskedUri || maskMongoUri(uri),
+        databaseName: dbName,
+        collectionPrefix: row?.collectionPrefix || '',
+        autoSync: row ? Boolean(row.autoSync) : true,
+        status: 'connected',
+        lastError: null,
+        lastTestedAt: row?.lastTestedAt || now,
+        lastSyncedAt: now,
+        lastSyncSummary: JSON.stringify(syncStats),
+        updatedAt: now,
+      };
+      if (mongoDb) {
+        await mongoDb.collection('mongo_integrations').updateOne(
+          { scope: 'platform', tenantId: null },
+          { $set: savedDoc },
+          { upsert: true }
+        );
+      } else {
+        const s = getEphemeralStore();
+        s.mongoIntegrations = s.mongoIntegrations.filter((i) => !(i.scope === 'platform' && i.tenantId === null));
+        s.mongoIntegrations.push(savedDoc);
       }
-      res.json({ syncStats, integration: buildStandaloneMongoStatus(updatedRow, 'platform', null) });
+      res.json({ syncStats, integration: buildStandaloneMongoStatus(savedDoc, 'platform', null, Boolean(mongoDb)) });
     } catch (error) {
       res.status(500).json({ error: formatMongoError(error) });
     }
@@ -1871,13 +2126,15 @@ export function mountStandaloneRouter(app: Express) {
 
   app.delete('/api/super-admin/integrations/mongodb', requireAuth, requireAdmin, requireSuperAdmin, async (_req, res) => {
     const { mongoDb } = await getCtx();
+    global._runtimeUiMongoUri = undefined;
+    global._runtimeUiMongoDbName = undefined;
     if (mongoDb) {
       await mongoDb.collection('mongo_integrations').deleteMany({ scope: 'platform', tenantId: null });
     } else {
       const s = getEphemeralStore();
       s.mongoIntegrations = s.mongoIntegrations.filter((i) => !(i.scope === 'platform' && i.tenantId === null));
     }
-    res.json({ integration: buildStandaloneMongoStatus(null, 'platform', null) });
+    res.json({ integration: buildStandaloneMongoStatus(null, 'platform', null, Boolean(mongoDb)) });
   });
 
   // Client Admin Profile & Core Routes
@@ -2109,6 +2366,7 @@ export function mountStandaloneRouter(app: Express) {
     if (parsed.data.adminNotes) patch.adminNotes = parsed.data.adminNotes;
     if (mongoDb) {
       const r = await mongoDb.collection('applications').updateMany({ id: { $in: parsed.data.ids } }, { $set: patch });
+      void runStandaloneAutoMirror(mongoDb);
       return res.json({ updatedCount: r.modifiedCount });
     }
     let count = 0;
@@ -2118,6 +2376,7 @@ export function mountStandaloneRouter(app: Express) {
         count++;
       }
     }
+    void runStandaloneAutoMirror(mongoDb);
     res.json({ updatedCount: count });
   });
 
@@ -2173,11 +2432,13 @@ export function mountStandaloneRouter(app: Express) {
     if (mongoDb) {
       await mongoDb.collection('applications').updateOne({ id }, { $set: patch });
       const updated = await mongoDb.collection('applications').findOne({ id });
+      void runStandaloneAutoMirror(mongoDb, updated?.tenantId);
       return res.json({ application: updated });
     }
     const row = getEphemeralStore().applications.find((a) => a.id === id);
     if (!row) return res.status(404).json({ error: 'Application not found.' });
     Object.assign(row, patch);
+    void runStandaloneAutoMirror(mongoDb, row.tenantId);
     res.json({ application: row });
   });
 
@@ -2191,6 +2452,14 @@ export function mountStandaloneRouter(app: Express) {
     if (parsed.data.coverImageUrl && !isSafeAssetOrHttpUrl(parsed.data.coverImageUrl)) {
       return res.status(400).json({ error: 'Invalid cover image URL.' });
     }
+
+    const existingTenant = (await listTenants(mongoDb)).find((x) => x.id === id);
+    const prevCf = getTenantCustomFields(existingTenant);
+    const mergedCf = {
+      ...prevCf,
+      ...parsed.data.customFields,
+      jobStatuses: parsed.data.customFields.jobStatuses || prevCf.jobStatuses || {},
+    };
 
     const patch: Record<string, any> = {
       nameBn: parsed.data.nameBn,
@@ -2207,7 +2476,7 @@ export function mountStandaloneRouter(app: Express) {
       contactWindowBn: parsed.data.contactWindowBn,
       contactWindowEn: parsed.data.contactWindowEn,
       paymentConfigJson: JSON.stringify(parsed.data.paymentConfig),
-      customFieldsJson: JSON.stringify(parsed.data.customFields),
+      customFieldsJson: JSON.stringify(mergedCf),
     };
     if (parsed.data.coverImageUrl) patch.coverImageUrl = parsed.data.coverImageUrl;
     if (parsed.data.helplinePhone) patch.helplinePhone = parsed.data.helplinePhone;
@@ -2217,11 +2486,13 @@ export function mountStandaloneRouter(app: Express) {
     if (mongoDb) {
       await mongoDb.collection('tenants').updateOne({ id }, { $set: patch });
       const updated = await mongoDb.collection('tenants').findOne({ id });
+      void runStandaloneAutoMirror(mongoDb, id);
       return res.json({ tenant: sanitizeTenant(updated!) });
     }
     const t = getEphemeralStore().tenants.find((x) => x.id === id);
     if (!t) return res.status(404).json({ error: 'Tenant not found.' });
     Object.assign(t, patch);
+    void runStandaloneAutoMirror(mongoDb, id);
     res.json({ tenant: sanitizeTenant(t) });
   };
   app.patch('/api/admin/tenants/:id', requireAuth, requireAdmin, updateTenantSettingsHandler);
@@ -2231,8 +2502,9 @@ export function mountStandaloneRouter(app: Express) {
     const { mongoDb } = await getCtx();
     const id = Number(req.params.id);
     if (req.adminUser?.tenantId && id !== req.adminUser.tenantId) return res.status(403).json({ error: 'Forbidden.' });
-    const jobs = await listJobs(mongoDb, id);
-    res.json({ jobs: jobs.map(({ _id: _, ...j }) => j) });
+    const [jobs, allTenants] = await Promise.all([listJobs(mongoDb, id), listTenants(mongoDb)]);
+    const tenant = allTenants.find((t) => t.id === id);
+    res.json({ jobs: jobs.map((j) => decorateJobWithStatus(j, tenant)) });
   });
 
   app.post('/api/admin/tenants/:id/jobs', requireAuth, requireAdmin, async (req: AuthRequest, res) => {
@@ -2241,14 +2513,19 @@ export function mountStandaloneRouter(app: Express) {
     if (req.adminUser?.tenantId && id !== req.adminUser.tenantId) return res.status(403).json({ error: 'Forbidden.' });
     const parsed = jobPostSchema.safeParse(req.body);
     if (!parsed.success) return res.status(400).json({ error: parsed.error.issues[0]?.message });
+    const statusChoice: CircularStatus =
+      parsed.data.circularStatus || (parsed.data.isActive === false ? 'paused' : 'active');
+    const { circularStatus: _omitCs, ...jobFields } = parsed.data;
     const newId = await nextSequence(mongoDb, 'job_posts');
-    const created = { id: newId, tenantId: id, ...parsed.data };
+    const created = { id: newId, tenantId: id, ...jobFields, isActive: statusChoice === 'active' };
     if (mongoDb) {
       await mongoDb.collection('job_posts').insertOne(created);
     } else {
       getEphemeralStore().jobPosts.push(created);
     }
-    res.status(201).json({ job: created });
+    await setTenantJobCircularStatus(mongoDb, id, newId, statusChoice);
+    void runStandaloneAutoMirror(mongoDb, id);
+    res.status(201).json({ job: { ...created, circularStatus: statusChoice } });
   });
 
   app.patch('/api/admin/jobs/:id', requireAuth, requireAdmin, async (req: AuthRequest, res) => {
@@ -2256,26 +2533,53 @@ export function mountStandaloneRouter(app: Express) {
     const id = Number(req.params.id);
     const parsed = jobPostUpdateSchema.safeParse(req.body);
     if (!parsed.success) return res.status(400).json({ error: parsed.error.issues[0]?.message });
-    if (mongoDb) {
-      await mongoDb.collection('job_posts').updateOne({ id }, { $set: parsed.data });
-      const updated = await mongoDb.collection('job_posts').findOne({ id });
-      return res.json({ job: updated });
+    const allJobs = await listJobs(mongoDb);
+    const existing = allJobs.find((j) => j.id === id);
+    if (!existing) return res.status(404).json({ error: 'Job not found.' });
+    if (req.adminUser?.tenantId && existing.tenantId !== req.adminUser.tenantId) {
+      return res.status(403).json({ error: 'Forbidden.' });
     }
-    const job = getEphemeralStore().jobPosts.find((j) => j.id === id);
-    if (!job) return res.status(404).json({ error: 'Job not found.' });
-    Object.assign(job, parsed.data);
-    res.json({ job });
+
+    const { circularStatus, ...restPatch } = parsed.data;
+    const nextPatch: Record<string, any> = { ...restPatch };
+    let resolvedStatus: CircularStatus | undefined = circularStatus;
+    if (circularStatus) {
+      nextPatch.isActive = circularStatus === 'active';
+    } else if (typeof parsed.data.isActive === 'boolean') {
+      resolvedStatus = parsed.data.isActive ? 'active' : 'paused';
+    }
+
+    if (mongoDb) {
+      await mongoDb.collection('job_posts').updateOne({ id }, { $set: nextPatch });
+      if (resolvedStatus) await setTenantJobCircularStatus(mongoDb, existing.tenantId, id, resolvedStatus);
+      const updated = await mongoDb.collection('job_posts').findOne({ id });
+      const tenant = (await listTenants(mongoDb)).find((t) => t.id === existing.tenantId);
+      void runStandaloneAutoMirror(mongoDb, existing.tenantId);
+      return res.json({ job: decorateJobWithStatus(updated, tenant) });
+    }
+    Object.assign(existing, nextPatch);
+    if (resolvedStatus) await setTenantJobCircularStatus(null, existing.tenantId, id, resolvedStatus);
+    const tenant = getEphemeralStore().tenants.find((t) => t.id === existing.tenantId);
+    void runStandaloneAutoMirror(null, existing.tenantId);
+    res.json({ job: decorateJobWithStatus(existing, tenant) });
   });
 
   app.delete('/api/admin/jobs/:id', requireAuth, requireAdmin, async (req: AuthRequest, res) => {
     const { mongoDb } = await getCtx();
     const id = Number(req.params.id);
+    const allJobs = await listJobs(mongoDb);
+    const existing = allJobs.find((j) => j.id === id);
+    if (!existing) return res.status(404).json({ error: 'Job not found.' });
+    if (req.adminUser?.tenantId && existing.tenantId !== req.adminUser.tenantId) {
+      return res.status(403).json({ error: 'Forbidden.' });
+    }
     if (mongoDb) {
       await mongoDb.collection('job_posts').deleteOne({ id });
     } else {
       const s = getEphemeralStore();
       s.jobPosts = s.jobPosts.filter((j) => j.id !== id);
     }
+    void runStandaloneAutoMirror(mongoDb, existing.tenantId);
     res.json({ ok: true });
   });
 
@@ -2285,7 +2589,7 @@ export function mountStandaloneRouter(app: Express) {
     if (!tenantId) return res.status(403).json({ error: 'Organization scope required.' });
     const { mongoDb } = await getCtx();
     const row = await getStandaloneIntegrationRow(mongoDb, 'tenant', tenantId);
-    res.json({ integration: buildStandaloneMongoStatus(row, 'tenant', tenantId) });
+    res.json({ integration: buildStandaloneMongoStatus(row, 'tenant', tenantId, Boolean(mongoDb)) });
   });
 
   app.post('/api/admin/integrations/mongodb/test', requireAuth, requireAdmin, async (req: AuthRequest, res) => {
@@ -2296,7 +2600,7 @@ export function mountStandaloneRouter(app: Express) {
     if (!parsed.success) return res.status(400).json({ error: parsed.error.issues[0]?.message });
     const row = await getStandaloneIntegrationRow(mongoDb, 'tenant', tenantId);
     const supplied = parsed.data.uri ? sanitizeMongoUriInput(parsed.data.uri) : '';
-    const uri = supplied || tryDecryptDocumentPayload(row?.encryptedUri) || getEnvMongoUri();
+    const uri = supplied || tryDecryptDocumentPayload(row?.encryptedUri) || getEffectiveMongoUri();
     if (!uri) return res.status(400).json({ error: 'Enter your MongoDB Atlas URI first.' });
     const result = await testMongoConnection(uri, parsed.data.databaseName);
     if (!result.ok) return res.status(400).json({ ok: false, error: result.error });
@@ -2312,13 +2616,18 @@ export function mountStandaloneRouter(app: Express) {
       if (!parsed.success) return res.status(400).json({ error: parsed.error.issues[0]?.message });
       const row = await getStandaloneIntegrationRow(mongoDb, 'tenant', tenantId);
       const supplied = parsed.data.uri ? sanitizeMongoUriInput(parsed.data.uri) : '';
-      const rawUri = supplied || tryDecryptDocumentPayload(row?.encryptedUri) || getEnvMongoUri();
+      const rawUri = supplied || tryDecryptDocumentPayload(row?.encryptedUri) || getEffectiveMongoUri();
       if (!rawUri) return res.status(400).json({ error: 'MongoDB Atlas connection URI is required.' });
       const uriCheck = validateMongoUri(rawUri);
       if (!uriCheck.ok) return res.status(400).json({ error: uriCheck.error });
       const uri = uriCheck.uri;
       const ping = await testMongoConnection(uri, parsed.data.databaseName);
       if (!ping.ok) return res.status(400).json({ error: ping.error });
+
+      if (!getEnvMongoUri()) {
+        global._runtimeUiMongoUri = uri;
+        global._runtimeUiMongoDbName = parsed.data.databaseName;
+      }
 
       const now = new Date().toISOString();
       let syncStats: any = null;
@@ -2347,14 +2656,16 @@ export function mountStandaloneRouter(app: Express) {
         lastSyncSummary: syncStats ? JSON.stringify(syncStats) : row?.lastSyncSummary || null,
         updatedAt: now,
       };
-      if (mongoDb) {
-        await mongoDb.collection('mongo_integrations').updateOne({ scope: 'tenant', tenantId }, { $set: savedDoc }, { upsert: true });
-      } else {
+      const targetDb = await getMongoDb().catch(() => mongoDb);
+      if (targetDb) {
+        await targetDb.collection('mongo_integrations').updateOne({ scope: 'tenant', tenantId }, { $set: savedDoc }, { upsert: true });
+      }
+      if (!mongoDb) {
         const s = getEphemeralStore();
         s.mongoIntegrations = s.mongoIntegrations.filter((i) => !(i.scope === 'tenant' && i.tenantId === tenantId));
         s.mongoIntegrations.push(savedDoc);
       }
-      res.json({ integration: buildStandaloneMongoStatus(savedDoc, 'tenant', tenantId), latencyMs: ping.latencyMs, syncStats });
+      res.json({ integration: buildStandaloneMongoStatus(savedDoc, 'tenant', tenantId, Boolean(targetDb)), latencyMs: ping.latencyMs, syncStats });
     } catch (error) {
       res.status(500).json({ error: formatMongoError(error) });
     }
@@ -2366,39 +2677,44 @@ export function mountStandaloneRouter(app: Express) {
       if (!tenantId) return res.status(403).json({ error: 'Organization scope required or forbidden.' });
       const { mongoDb } = await getCtx();
       const row = await getStandaloneIntegrationRow(mongoDb, 'tenant', tenantId);
-      const uri = tryDecryptDocumentPayload(row?.encryptedUri) || getEnvMongoUri();
+      const uri = tryDecryptDocumentPayload(row?.encryptedUri) || getEffectiveMongoUri();
       if (!uri) return res.status(400).json({ error: 'Organization MongoDB is not configured yet.' });
+      const dbName = row?.databaseName || getMongoDbName();
       const syncStats = await runStandaloneSyncToMongo({
         sourceMongoDb: mongoDb,
         uri,
-        databaseName: row?.databaseName || `org_${tenantId}_recruitment`,
-        collectionPrefix: row?.collectionPrefix || `org_${tenantId}_`,
+        databaseName: dbName,
+        collectionPrefix: row?.collectionPrefix || '',
         tenantId,
       });
       const now = new Date().toISOString();
-      let updatedRow = row;
-      if (row) {
-        updatedRow = {
-          ...row,
-          status: 'connected',
-          lastError: null,
-          lastSyncedAt: now,
-          lastSyncSummary: JSON.stringify(syncStats),
-          updatedAt: now,
-        };
-        if (mongoDb) {
-          await mongoDb.collection('mongo_integrations').updateOne(
-            { scope: 'tenant', tenantId },
-            { $set: { status: 'connected', lastError: null, lastSyncedAt: now, lastSyncSummary: JSON.stringify(syncStats), updatedAt: now } }
-          );
-        } else {
-          const s = getEphemeralStore();
-          s.mongoIntegrations = s.mongoIntegrations.map((i) =>
-            i.scope === 'tenant' && i.tenantId === tenantId ? updatedRow : i
-          );
-        }
+      const savedDoc = {
+        scope: 'tenant',
+        tenantId,
+        encryptedUri: row?.encryptedUri || encryptDocumentPayload(uri),
+        maskedUri: row?.maskedUri || maskMongoUri(uri),
+        databaseName: dbName,
+        collectionPrefix: row?.collectionPrefix || '',
+        autoSync: row ? Boolean(row.autoSync) : true,
+        status: 'connected',
+        lastError: null,
+        lastTestedAt: row?.lastTestedAt || now,
+        lastSyncedAt: now,
+        lastSyncSummary: JSON.stringify(syncStats),
+        updatedAt: now,
+      };
+      if (mongoDb) {
+        await mongoDb.collection('mongo_integrations').updateOne(
+          { scope: 'tenant', tenantId },
+          { $set: savedDoc },
+          { upsert: true }
+        );
+      } else {
+        const s = getEphemeralStore();
+        s.mongoIntegrations = s.mongoIntegrations.filter((i) => !(i.scope === 'tenant' && i.tenantId === tenantId));
+        s.mongoIntegrations.push(savedDoc);
       }
-      res.json({ syncStats, integration: buildStandaloneMongoStatus(updatedRow, 'tenant', tenantId) });
+      res.json({ syncStats, integration: buildStandaloneMongoStatus(savedDoc, 'tenant', tenantId, Boolean(mongoDb)) });
     } catch (error) {
       res.status(500).json({ error: formatMongoError(error) });
     }
@@ -2414,7 +2730,7 @@ export function mountStandaloneRouter(app: Express) {
       const s = getEphemeralStore();
       s.mongoIntegrations = s.mongoIntegrations.filter((i) => !(i.scope === 'tenant' && i.tenantId === tenantId));
     }
-    res.json({ integration: buildStandaloneMongoStatus(null, 'tenant', tenantId) });
+    res.json({ integration: buildStandaloneMongoStatus(null, 'tenant', tenantId, Boolean(mongoDb)) });
   });
 
   // Safety catch-all for any unmatched API route in standalone mode so it returns JSON, never HTML

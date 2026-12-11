@@ -11,6 +11,8 @@ export interface PaymentChannel {
   isActive?: boolean;
 }
 
+export type CircularStatus = 'active' | 'paused' | 'inactive';
+
 export interface CustomFieldConfig {
   requireFatherName: boolean;
   requireMotherName: boolean;
@@ -19,6 +21,7 @@ export interface CustomFieldConfig {
   requireExperience: boolean;
   poweredByEnabled?: boolean;
   poweredByText?: string;
+  jobStatuses?: Record<string, CircularStatus>;
 }
 
 export interface Tenant {
@@ -79,11 +82,12 @@ export interface JobPost {
   vacancies: number;
   deadlineDate: string;
   isActive: boolean;
+  circularStatus?: CircularStatus;
 }
 
 export interface DocumentMeta {
   id?: number;
-  docType: 'photo' | 'signature' | 'nid' | 'certificate' | 'cv';
+  docType: 'photo' | 'signature' | 'nid' | 'nid_front' | 'nid_back' | 'certificate' | 'cv';
   fileName: string;
   mimeType: string;
   fileSize: number;
@@ -148,5 +152,8 @@ export interface MongoIntegrationStatus {
     jobsSynced: number;
     applicationsSynced: number;
   } | null;
+  dbMode?: 'mongodb' | 'postgres' | 'ephemeral';
+  persistent?: boolean;
 }
+
 

@@ -2,7 +2,7 @@ import express from 'express';
 import serverless from 'serverless-http';
 import { GoogleGenAI, Type } from '@google/genai';
 import { checkRateLimit } from '../../src/lib/crypto.ts';
-import { getEnvMongoUri, mountStandaloneRouter } from '../../src/lib/mongoStandalone.ts';
+import { getEffectiveMongoUri, getEnvMongoUri, mountStandaloneRouter } from '../../src/lib/mongoStandalone.ts';
 
 const app = express();
 app.set('trust proxy', true);
@@ -17,10 +17,14 @@ function getClientIp(req: express.Request): string {
 }
 
 app.get('/api/health', (_req, res) => {
+  const hasMongoUriEnv = Boolean(getEnvMongoUri());
+  const hasAnyMongoUri = Boolean(getEffectiveMongoUri());
   res.json({
     status: 'ok',
     runtime: 'netlify-serverless',
-    dbMode: getEnvMongoUri() ? 'mongodb' : 'ephemeral',
+    dbMode: hasAnyMongoUri ? 'mongodb' : 'ephemeral',
+    persistent: hasMongoUriEnv,
+    hasMongoUriEnv,
   });
 });
 

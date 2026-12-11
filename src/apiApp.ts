@@ -33,19 +33,21 @@ import {
   getIntegrationRow,
   maskMongoUri,
   mirrorApplicationToActiveMongo,
+  mirrorJobToActiveMongo,
+  mirrorTenantToActiveMongo,
   sanitizeMongoUriInput,
   syncDataToMongo,
   testMongoConnection,
   validateMongoUri,
 } from './lib/mongoConnector.ts';
-import { getEnvMongoUri, mountStandaloneRouter } from './lib/mongoStandalone.ts';
+import { getEffectiveMongoUri, getEnvMongoUri, mountStandaloneRouter } from './lib/mongoStandalone.ts';
 import {
   type AuthRequest,
   requireAdmin,
   requireAuth,
   requireSuperAdmin,
 } from './middleware/auth.ts';
-import type { PaymentChannel } from './shared/types.ts';
+import type { CircularStatus, PaymentChannel } from './shared/types.ts';
 import {
   bulkApplicationUpdateSchema,
   jobPostSchema,
@@ -131,15 +133,71 @@ async function getDecryptedDocDataUri(
   }
 }
 
+function getTenantCustomFields(tenant?: { customFieldsJson?: string | null } | null): Record<string, any> {
+  if (!tenant?.customFieldsJson) return {};
+  try {
+    const parsed = JSON.parse(tenant.customFieldsJson);
+    return parsed && typeof parsed === 'object' ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+function resolveJobCircularStatus(
+  job: { id: number; isActive: boolean },
+  tenant?: { customFieldsJson?: string | null } | null
+): CircularStatus {
+  if (job.isActive) return 'active';
+  const cf = getTenantCustomFields(tenant);
+  const stored = cf?.jobStatuses?.[String(job.id)];
+  if (stored === 'paused' || stored === 'inactive' || stored === 'active') {
+    return stored === 'active' ? 'paused' : stored;
+  }
+  return 'paused';
+}
+
+function decorateJobWithStatus<T extends { id: number; isActive: boolean }>(
+  job: T,
+  tenant?: { customFieldsJson?: string | null } | null
+): T & { circularStatus: CircularStatus } {
+  return {
+    ...job,
+    circularStatus: resolveJobCircularStatus(job, tenant),
+  };
+}
+
+async function setTenantJobCircularStatus(
+  tenantId: number,
+  jobId: number,
+  status: CircularStatus
+): Promise<void> {
+  const [tenantRow] = await db.select().from(tenants).where(eq(tenants.id, tenantId));
+  if (!tenantRow) return;
+  const cf = getTenantCustomFields(tenantRow);
+  const prevStatuses =
+    cf.jobStatuses && typeof cf.jobStatuses === 'object' ? { ...cf.jobStatuses } : {};
+  prevStatuses[String(jobId)] = status;
+  cf.jobStatuses = prevStatuses;
+  await db
+    .update(tenants)
+    .set({ customFieldsJson: JSON.stringify(cf) })
+    .where(eq(tenants.id, tenantId));
+}
+
 // Health check
 app.get('/api/health', (_req, res) => {
+  const hasEnvMongo = Boolean(getEnvMongoUri());
+  const hasEffectiveMongo = Boolean(getEffectiveMongoUri());
+  const dbMode = isPostgresConfigured()
+    ? 'postgres'
+    : hasEffectiveMongo
+    ? 'mongodb'
+    : 'ephemeral';
   res.json({
     status: 'ok',
-    dbMode: isPostgresConfigured()
-      ? 'postgres'
-      : getEnvMongoUri()
-      ? 'mongodb'
-      : 'ephemeral',
+    dbMode,
+    persistent: isPostgresConfigured() || hasEnvMongo,
+    hasMongoUriEnv: hasEnvMongo,
   });
 });
 
@@ -250,7 +308,7 @@ app.get('/api/public/portal', async (_req, res) => {
 
     res.json({
       tenant: sanitizeTenantForClient(tenant),
-      jobs,
+      jobs: jobs.map((j) => decorateJobWithStatus(j, tenant)),
       isClosed: closure.isClosed,
       closedReason: closure.closedReason,
     });
@@ -281,7 +339,7 @@ app.get('/api/tenants/:slug', async (req, res) => {
 
     res.json({
       tenant: sanitizeTenantForClient(tenant),
-      jobs,
+      jobs: jobs.map((j) => decorateJobWithStatus(j, tenant)),
       isClosed: closure.isClosed,
       closedReason: closure.closedReason,
     });
@@ -482,19 +540,31 @@ app.get('/api/applications/draft/:draftToken', async (req, res) => {
       appRow.status === 'draft' && Date.now() - lastAct > IDLE_TIMEOUT_MS;
 
     const docs = await db
-      .select({
-        id: applicationDocuments.id,
-        docType: applicationDocuments.docType,
-        fileName: applicationDocuments.fileName,
-        mimeType: applicationDocuments.mimeType,
-        fileSize: applicationDocuments.fileSize,
-      })
+      .select()
       .from(applicationDocuments)
       .where(eq(applicationDocuments.applicationId, appRow.id));
 
+    const docsWithPreview = docs.map((d) => {
+      let dataUri = '';
+      try {
+        const plainB64 = decryptDocumentPayload(d.encryptedData);
+        dataUri = `data:${d.mimeType};base64,${plainB64}`;
+      } catch {
+        dataUri = '';
+      }
+      return {
+        id: d.id,
+        docType: d.docType,
+        fileName: d.fileName,
+        mimeType: d.mimeType,
+        fileSize: d.fileSize,
+        dataUri,
+      };
+    });
+
     res.json({
       application: appRow,
-      documents: docs,
+      documents: docsWithPreview,
       idleExpired,
     });
   } catch (error) {
@@ -569,6 +639,7 @@ app.put('/api/applications/:draftToken/step/:stepNum', async (req, res) => {
         })
         .where(eq(applications.id, existing.id))
         .returning();
+      void mirrorApplicationToActiveMongo(existing.id);
       return res.json({ application: updated });
     }
 
@@ -610,6 +681,7 @@ app.put('/api/applications/:draftToken/step/:stepNum', async (req, res) => {
         })
         .where(eq(applications.id, existing.id))
         .returning();
+      void mirrorApplicationToActiveMongo(existing.id);
       return res.json({ application: updated });
     }
 
@@ -632,6 +704,7 @@ app.put('/api/applications/:draftToken/step/:stepNum', async (req, res) => {
         })
         .where(eq(applications.id, existing.id))
         .returning();
+      void mirrorApplicationToActiveMongo(existing.id);
       return res.json({ application: updated });
     }
 
@@ -641,8 +714,15 @@ app.put('/api/applications/:draftToken/step/:stepNum', async (req, res) => {
         .from(applicationDocuments)
         .where(eq(applicationDocuments.applicationId, existing.id));
       const uploadedTypes = new Set(docs.map((d) => d.docType));
-      const required = ['photo', 'signature', 'nid', 'certificate', 'cv'];
-      const missing = required.filter((t) => !uploadedTypes.has(t));
+      const missing: string[] = [];
+      for (const reqDoc of ['photo', 'signature', 'certificate', 'cv']) {
+        if (!uploadedTypes.has(reqDoc)) missing.push(reqDoc);
+      }
+      const hasDualNid = uploadedTypes.has('nid_front') && uploadedTypes.has('nid_back');
+      if (!hasDualNid && !uploadedTypes.has('nid')) {
+        if (!uploadedTypes.has('nid_front')) missing.push('nid_front');
+        if (!uploadedTypes.has('nid_back')) missing.push('nid_back');
+      }
       if (missing.length > 0) {
         return res.status(400).json({
           error: `Please upload all required documents: ${missing.join(', ')}`,
@@ -658,6 +738,7 @@ app.put('/api/applications/:draftToken/step/:stepNum', async (req, res) => {
         })
         .where(eq(applications.id, existing.id))
         .returning();
+      void mirrorApplicationToActiveMongo(existing.id);
       return res.json({ application: updated });
     }
 
@@ -668,22 +749,26 @@ app.put('/api/applications/:draftToken/step/:stepNum', async (req, res) => {
   }
 });
 
-// Public: Upload & encrypt document (photo, signature, nid, certificate, cv)
+// Public: Upload & encrypt document (photo, signature, nid_front, nid_back, certificate, cv)
 app.post('/api/applications/:draftToken/documents', async (req, res) => {
   try {
     const token = String(req.params.draftToken || '').trim();
     const { docType, fileName, mimeType, base64Data } = req.body || {};
 
-    if (!['photo', 'signature', 'nid', 'certificate', 'cv'].includes(docType)) {
+    if (!['photo', 'signature', 'nid', 'nid_front', 'nid_back', 'certificate', 'cv'].includes(docType)) {
       return res.status(400).json({ error: 'Invalid document type.' });
     }
 
+    const normalizedMime =
+      String(mimeType || '').toLowerCase() === 'image/jpg'
+        ? 'image/jpeg'
+        : String(mimeType || '').toLowerCase();
     const isImageOnly = docType === 'photo' || docType === 'signature';
     const allowedMimes = isImageOnly
       ? ['image/jpeg', 'image/png', 'image/webp']
       : ['image/jpeg', 'image/png', 'image/webp', 'application/pdf'];
 
-    if (!allowedMimes.includes(mimeType)) {
+    if (!allowedMimes.includes(normalizedMime)) {
       return res.status(400).json({
         error: isImageOnly
           ? `${docType === 'photo' ? 'Passport photo' : 'Signature'} must be JPG, PNG, or WebP.`
@@ -691,11 +776,14 @@ app.post('/api/applications/:draftToken/documents', async (req, res) => {
       });
     }
 
-    if (typeof base64Data !== 'string' || base64Data.length < 16) {
+    const cleanBase64 = typeof base64Data === 'string'
+      ? base64Data.replace(/^data:[^;]+;base64,/, '')
+      : '';
+    if (cleanBase64.length < 16) {
       return res.status(400).json({ error: 'File payload missing.' });
     }
 
-    const rawBytes = Math.floor((base64Data.length * 3) / 4);
+    const rawBytes = Math.floor((cleanBase64.length * 3) / 4);
     if (rawBytes > 2.2 * 1024 * 1024) {
       return res.status(400).json({ error: 'File exceeds maximum 2MB size limit.' });
     }
@@ -712,7 +800,7 @@ app.post('/api/applications/:draftToken/documents', async (req, res) => {
       return res.status(400).json({ error: 'Cannot modify documents after submission.' });
     }
 
-    const encrypted = encryptDocumentPayload(base64Data);
+    const encrypted = encryptDocumentPayload(cleanBase64);
 
     await db
       .delete(applicationDocuments)
@@ -729,7 +817,7 @@ app.post('/api/applications/:draftToken/documents', async (req, res) => {
         applicationId: appRow.id,
         docType,
         fileName: String(fileName || `${docType}.bin`).slice(0, 120),
-        mimeType,
+        mimeType: normalizedMime,
         fileSize: rawBytes,
         encryptedData: encrypted,
       })
@@ -769,7 +857,14 @@ app.post('/api/applications/:draftToken/documents', async (req, res) => {
       })
       .where(eq(applications.id, appRow.id));
 
-    res.status(201).json({ document: savedDoc });
+    void mirrorApplicationToActiveMongo(appRow.id);
+
+    res.status(201).json({
+      document: {
+        ...savedDoc,
+        dataUri: `data:${normalizedMime};base64,${cleanBase64}`,
+      },
+    });
   } catch (error) {
     console.error('Document upload error:', error);
     res.status(500).json({ error: 'Failed to encrypt and store document.' });
@@ -797,6 +892,7 @@ app.delete('/api/applications/:draftToken/documents/:docType', async (req, res) 
         )
       );
 
+    void mirrorApplicationToActiveMongo(appRow.id);
     res.json({ ok: true });
   } catch {
     res.status(500).json({ error: 'Failed to delete document.' });
@@ -887,6 +983,8 @@ app.post('/api/applications/:draftToken/payment', async (req, res) => {
       })
       .where(eq(applications.id, existing.id))
       .returning();
+
+    void mirrorApplicationToActiveMongo(updated.id);
 
     res.json({ application: updated });
   } catch (error) {
@@ -1453,7 +1551,7 @@ app.get(
       res.json({
         tenant: sanitizeTenantForClient(tenant),
         jobs: orgJobs.map((j) => ({
-          ...j,
+          ...decorateJobWithStatus(j, tenant),
           applicantCount: appCountByJob.get(j.id) || 0,
         })),
         gateways,
@@ -1510,6 +1608,8 @@ app.patch(
       if (!updated) {
         return res.status(404).json({ error: 'Organization not found.' });
       }
+
+      void mirrorTenantToActiveMongo(id);
 
       res.json({ tenant: sanitizeTenantForClient(updated) });
     } catch (error) {
@@ -1623,32 +1723,38 @@ app.post(
           .toISOString()
           .slice(0, 10);
 
-        await tx.insert(jobPosts).values({
-          tenantId: newTenant.id,
-          code: `${newTenant.idPrefix}-2026-01`,
-          titleBn: 'ম্যানেজমেন্ট ট্রেইনি / অফিসার',
-          titleEn: 'Management Trainee / Officer',
-          departmentBn: 'সাধারণ ও কর্পোরেট বিভাগ',
-          departmentEn: 'General & Corporate Operations',
-          circularSummaryBn: `${newTenant.nameBn}-এ দক্ষ ও উদ্যমী স্নাতকদের জন্য অফিশিয়াল নিয়োগ বিজ্ঞপ্তি।`,
-          circularSummaryEn: `Official recruitment opening for graduates at ${newTenant.nameEn}.`,
-          educationReqBn: 'স্নাতক / স্নাতকোত্তর ডিগ্রি',
-          educationReqEn: 'Bachelor or Master degree from a recognized university',
-          experienceReqBn: 'অভিজ্ঞতা অগ্রাধিকারযোগ্য (ফ্রেশাররাও আবেদন করতে পারবেন)',
-          experienceReqEn: 'Fresh graduates or experienced candidates encouraged',
-          ageLimitBn: 'সর্বোচ্চ ৩০ বছর',
-          ageLimitEn: 'Maximum 30 years',
-          salaryRangeBn: 'প্রতিষ্ঠানের বেতন কাঠামো অনুযায়ী',
-          salaryRangeEn: 'Competitive institutional package',
-          vacancies: 25,
-          deadlineDate: futureDeadline,
-          isActive: true,
-        });
+        const [defaultJob] = await tx
+          .insert(jobPosts)
+          .values({
+            tenantId: newTenant.id,
+            code: `${newTenant.idPrefix}-2026-01`,
+            titleBn: 'ম্যানেজমেন্ট ট্রেইনি / অফিসার',
+            titleEn: 'Management Trainee / Officer',
+            departmentBn: 'সাধারণ ও কর্পোরেট বিভাগ',
+            departmentEn: 'General & Corporate Operations',
+            circularSummaryBn: `${newTenant.nameBn}-এ দক্ষ ও উদ্যমী স্নাতকদের জন্য অফিশিয়াল নিয়োগ বিজ্ঞপ্তি।`,
+            circularSummaryEn: `Official recruitment opening for graduates at ${newTenant.nameEn}.`,
+            educationReqBn: 'স্নাতক / স্নাতকোত্তর ডিগ্রি',
+            educationReqEn: 'Bachelor or Master degree from a recognized university',
+            experienceReqBn: 'অভিজ্ঞতা অগ্রাধিকারযোগ্য (ফ্রেশাররাও আবেদন করতে পারবেন)',
+            experienceReqEn: 'Fresh graduates or experienced candidates encouraged',
+            ageLimitBn: 'সর্বোচ্চ ৩০ বছর',
+            ageLimitEn: 'Maximum 30 years',
+            salaryRangeBn: 'প্রতিষ্ঠানের বেতন কাঠামো অনুযায়ী',
+            salaryRangeEn: 'Competitive institutional package',
+            vacancies: 25,
+            deadlineDate: futureDeadline,
+            isActive: true,
+          })
+          .returning();
 
-        return newTenant;
+        return { newTenant, defaultJob };
       });
 
-      res.status(201).json({ tenant: sanitizeTenantForClient(created) });
+      void mirrorTenantToActiveMongo(created.newTenant.id);
+      if (created.defaultJob) void mirrorJobToActiveMongo(created.defaultJob.id);
+
+      res.status(201).json({ tenant: sanitizeTenantForClient(created.newTenant) });
     } catch (error: any) {
       console.error('Super Admin create tenant error:', error);
       res.status(500).json({ error: error?.message || 'Failed to create organization.' });
@@ -1728,6 +1834,7 @@ app.patch(
             existingCf = {};
           }
           updateFields.customFieldsJson = JSON.stringify({
+            ...existingCf,
             requireFatherName: Boolean(existingCf.requireFatherName ?? true),
             requireMotherName: Boolean(existingCf.requireMotherName ?? true),
             requireAddress: Boolean(existingCf.requireAddress ?? true),
@@ -1755,6 +1862,8 @@ app.patch(
       if (!updated) {
         return res.status(404).json({ error: 'Organization not found.' });
       }
+
+      void mirrorTenantToActiveMongo(id);
 
       res.json({ tenant: sanitizeTenantForClient(updated) });
     } catch (error) {
@@ -1787,10 +1896,155 @@ app.post(
         return row;
       });
 
+      const allAfterActivate = await db.select({ id: tenants.id }).from(tenants);
+      for (const item of allAfterActivate) {
+        void mirrorTenantToActiveMongo(item.id);
+      }
+
       res.json({ tenant: sanitizeTenantForClient(activated) });
     } catch (error) {
       console.error('Super Admin activate error:', error);
       res.status(500).json({ error: 'Failed to switch active public portal.' });
+    }
+  }
+);
+
+app.post(
+  '/api/super-admin/tenants/:id/jobs',
+  requireAuth,
+  requireAdmin,
+  requireSuperAdmin,
+  async (req: AuthRequest, res) => {
+    try {
+      const tenantId = Number(req.params.id);
+      const [tenantRow] = await db.select().from(tenants).where(eq(tenants.id, tenantId));
+      if (!tenantRow) return res.status(404).json({ error: 'Organization not found.' });
+
+      const parsed = jobPostSchema.safeParse(req.body);
+      if (!parsed.success) {
+        return res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid job circular.' });
+      }
+      const { circularStatus, ...jobFields } = parsed.data;
+      const targetStatus: CircularStatus =
+        circularStatus || (jobFields.isActive === false ? 'paused' : 'active');
+
+      const [created] = await db
+        .insert(jobPosts)
+        .values({
+          tenantId,
+          ...jobFields,
+          isActive: targetStatus === 'active',
+        })
+        .returning();
+
+      await setTenantJobCircularStatus(tenantId, created.id, targetStatus);
+      void mirrorJobToActiveMongo(created.id);
+      void mirrorTenantToActiveMongo(tenantId);
+
+      res.status(201).json({ job: { ...created, circularStatus: targetStatus } });
+    } catch (error) {
+      console.error('Super Admin create job error:', error);
+      res.status(500).json({ error: 'Failed to create job circular.' });
+    }
+  }
+);
+
+app.patch(
+  '/api/super-admin/jobs/:id',
+  requireAuth,
+  requireAdmin,
+  requireSuperAdmin,
+  async (req: AuthRequest, res) => {
+    try {
+      const id = Number(req.params.id);
+      const rows = await db.select().from(jobPosts).where(eq(jobPosts.id, id));
+      const existing = rows[0];
+      if (!existing) return res.status(404).json({ error: 'Job not found.' });
+
+      const parsed = jobPostUpdateSchema.safeParse(req.body);
+      if (!parsed.success) {
+        return res.status(400).json({
+          error: parsed.error.issues[0]?.message || 'Invalid circular update.',
+        });
+      }
+
+      const d = parsed.data;
+      const [tenantRow] = await db.select().from(tenants).where(eq(tenants.id, existing.tenantId));
+      const nextCircularStatus: CircularStatus =
+        d.circularStatus ??
+        (typeof d.isActive === 'boolean'
+          ? d.isActive
+            ? 'active'
+            : 'paused'
+          : resolveJobCircularStatus(existing, tenantRow));
+
+      const [updated] = await db
+        .update(jobPosts)
+        .set({
+          isActive: nextCircularStatus === 'active',
+          code: d.code ?? existing.code,
+          titleBn: d.titleBn ?? existing.titleBn,
+          titleEn: d.titleEn ?? existing.titleEn,
+          departmentBn: d.departmentBn ?? existing.departmentBn,
+          departmentEn: d.departmentEn ?? existing.departmentEn,
+          circularSummaryBn: d.circularSummaryBn ?? existing.circularSummaryBn,
+          circularSummaryEn: d.circularSummaryEn ?? existing.circularSummaryEn,
+          educationReqBn: d.educationReqBn ?? existing.educationReqBn,
+          educationReqEn: d.educationReqEn ?? existing.educationReqEn,
+          experienceReqBn: d.experienceReqBn ?? existing.experienceReqBn,
+          experienceReqEn: d.experienceReqEn ?? existing.experienceReqEn,
+          ageLimitBn: d.ageLimitBn ?? existing.ageLimitBn,
+          ageLimitEn: d.ageLimitEn ?? existing.ageLimitEn,
+          salaryRangeBn: d.salaryRangeBn ?? existing.salaryRangeBn,
+          salaryRangeEn: d.salaryRangeEn ?? existing.salaryRangeEn,
+          vacancies: typeof d.vacancies === 'number' ? d.vacancies : existing.vacancies,
+          deadlineDate: d.deadlineDate ?? existing.deadlineDate,
+        })
+        .where(eq(jobPosts.id, id))
+        .returning();
+
+      await setTenantJobCircularStatus(existing.tenantId, id, nextCircularStatus);
+      void mirrorJobToActiveMongo(id);
+      void mirrorTenantToActiveMongo(existing.tenantId);
+
+      res.json({ job: { ...updated, circularStatus: nextCircularStatus } });
+    } catch (error) {
+      console.error('Super Admin update job error:', error);
+      res.status(500).json({ error: 'Failed to update job circular.' });
+    }
+  }
+);
+
+app.delete(
+  '/api/super-admin/jobs/:id',
+  requireAuth,
+  requireAdmin,
+  requireSuperAdmin,
+  async (req: AuthRequest, res) => {
+    try {
+      const id = Number(req.params.id);
+      const rows = await db.select().from(jobPosts).where(eq(jobPosts.id, id));
+      const existing = rows[0];
+      if (!existing) return res.status(404).json({ error: 'Job not found.' });
+
+      const referencingApps = await db
+        .select({ id: applications.id })
+        .from(applications)
+        .where(eq(applications.jobPostId, id));
+
+      if (referencingApps.length > 0) {
+        await db.update(jobPosts).set({ isActive: false }).where(eq(jobPosts.id, id));
+        await setTenantJobCircularStatus(existing.tenantId, id, 'inactive');
+        void mirrorJobToActiveMongo(id);
+        void mirrorTenantToActiveMongo(existing.tenantId);
+        return res.json({ ok: true, archived: true });
+      }
+
+      await db.delete(jobPosts).where(eq(jobPosts.id, id));
+      void mirrorJobToActiveMongo(id, { tenantId: existing.tenantId });
+      res.json({ ok: true });
+    } catch {
+      res.status(500).json({ error: 'Failed to delete job post.' });
     }
   }
 );
@@ -2339,6 +2593,20 @@ app.patch('/api/admin/tenants/:id', requireAuth, requireAdmin, async (req: AuthR
       return res.status(400).json({ error: 'Invalid cover image format.' });
     }
 
+    const [existingTenant] = await db.select().from(tenants).where(eq(tenants.id, id));
+    if (!existingTenant) {
+      return res.status(404).json({ error: 'Organization not found.' });
+    }
+    const existingCf = getTenantCustomFields(existingTenant);
+    const mergedCustomFields = {
+      ...parsed.data.customFields,
+      jobStatuses:
+        parsed.data.customFields.jobStatuses ||
+        (existingCf.jobStatuses && typeof existingCf.jobStatuses === 'object'
+          ? existingCf.jobStatuses
+          : undefined),
+    };
+
     const updateSet: Record<string, any> = {
       nameBn: parsed.data.nameBn,
       nameEn: parsed.data.nameEn,
@@ -2354,7 +2622,7 @@ app.patch('/api/admin/tenants/:id', requireAuth, requireAdmin, async (req: AuthR
       contactWindowBn: parsed.data.contactWindowBn,
       contactWindowEn: parsed.data.contactWindowEn,
       paymentConfigJson: JSON.stringify(parsed.data.paymentConfig),
-      customFieldsJson: JSON.stringify(parsed.data.customFields),
+      customFieldsJson: JSON.stringify(mergedCustomFields),
     };
 
     if (parsed.data.coverImageUrl) updateSet.coverImageUrl = parsed.data.coverImageUrl;
@@ -2367,6 +2635,8 @@ app.patch('/api/admin/tenants/:id', requireAuth, requireAdmin, async (req: AuthR
       .set(updateSet)
       .where(eq(tenants.id, id))
       .returning();
+
+    void mirrorTenantToActiveMongo(id);
 
     res.json({ tenant: sanitizeTenantForClient(updated) });
   } catch (error) {
@@ -2381,12 +2651,11 @@ app.get('/api/admin/tenants/:id/jobs', requireAuth, requireAdmin, async (req: Au
     if (req.adminUser?.tenantId && id !== req.adminUser.tenantId) {
       return res.status(403).json({ error: 'Forbidden.' });
     }
-    const jobs = await db
-      .select()
-      .from(jobPosts)
-      .where(eq(jobPosts.tenantId, id))
-      .orderBy(desc(jobPosts.id));
-    res.json({ jobs });
+    const [[tenantRow], jobs] = await Promise.all([
+      db.select().from(tenants).where(eq(tenants.id, id)),
+      db.select().from(jobPosts).where(eq(jobPosts.tenantId, id)).orderBy(desc(jobPosts.id)),
+    ]);
+    res.json({ jobs: jobs.map((j) => decorateJobWithStatus(j, tenantRow)) });
   } catch {
     res.status(500).json({ error: 'Failed to load jobs.' });
   }
@@ -2403,15 +2672,24 @@ app.post('/api/admin/tenants/:id/jobs', requireAuth, requireAdmin, async (req: A
       return res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid job circular' });
     }
 
+    const { circularStatus, ...jobFields } = parsed.data;
+    const targetStatus: CircularStatus =
+      circularStatus || (jobFields.isActive === false ? 'paused' : 'active');
+
     const [created] = await db
       .insert(jobPosts)
       .values({
         tenantId: id,
-        ...parsed.data,
+        ...jobFields,
+        isActive: targetStatus === 'active',
       })
       .returning();
 
-    res.status(201).json({ job: created });
+    await setTenantJobCircularStatus(id, created.id, targetStatus);
+    void mirrorJobToActiveMongo(created.id);
+    void mirrorTenantToActiveMongo(id);
+
+    res.status(201).json({ job: { ...created, circularStatus: targetStatus } });
   } catch (error) {
     console.error('Create job post error:', error);
     res.status(500).json({ error: 'Failed to create job circular.' });
@@ -2437,10 +2715,19 @@ app.patch('/api/admin/jobs/:id', requireAuth, requireAdmin, async (req: AuthRequ
     }
 
     const d = parsed.data;
+    const [tenantRow] = await db.select().from(tenants).where(eq(tenants.id, existing.tenantId));
+    const nextCircularStatus: CircularStatus =
+      d.circularStatus ??
+      (typeof d.isActive === 'boolean'
+        ? d.isActive
+          ? 'active'
+          : 'paused'
+        : resolveJobCircularStatus(existing, tenantRow));
+
     const [updated] = await db
       .update(jobPosts)
       .set({
-        isActive: typeof d.isActive === 'boolean' ? d.isActive : existing.isActive,
+        isActive: nextCircularStatus === 'active',
         code: d.code ?? existing.code,
         titleBn: d.titleBn ?? existing.titleBn,
         titleEn: d.titleEn ?? existing.titleEn,
@@ -2462,7 +2749,11 @@ app.patch('/api/admin/jobs/:id', requireAuth, requireAdmin, async (req: AuthRequ
       .where(eq(jobPosts.id, id))
       .returning();
 
-    res.json({ job: updated });
+    await setTenantJobCircularStatus(existing.tenantId, id, nextCircularStatus);
+    void mirrorJobToActiveMongo(id);
+    void mirrorTenantToActiveMongo(existing.tenantId);
+
+    res.json({ job: { ...updated, circularStatus: nextCircularStatus } });
   } catch (error) {
     console.error('Update job post error:', error);
     res.status(500).json({ error: 'Failed to update job post.' });
@@ -2487,10 +2778,14 @@ app.delete('/api/admin/jobs/:id', requireAuth, requireAdmin, async (req: AuthReq
 
     if (referencingApps.length > 0) {
       await db.update(jobPosts).set({ isActive: false }).where(eq(jobPosts.id, id));
+      await setTenantJobCircularStatus(existing.tenantId, id, 'inactive');
+      void mirrorJobToActiveMongo(id);
+      void mirrorTenantToActiveMongo(existing.tenantId);
       return res.json({ ok: true, archived: true });
     }
 
     await db.delete(jobPosts).where(eq(jobPosts.id, id));
+    void mirrorJobToActiveMongo(id, { tenantId: existing.tenantId });
     res.json({ ok: true });
   } catch {
     res.status(500).json({ error: 'Failed to delete job post.' });
@@ -2505,7 +2800,7 @@ function buildMongoStatusResponse(
   tenantId: number | null
 ) {
   if (!row) {
-    const envUri = scope === 'platform' ? getEnvMongoUri() : '';
+    const envUri = getEnvMongoUri();
     if (envUri) {
       return {
         configured: true,
@@ -2517,6 +2812,8 @@ function buildMongoStatusResponse(
         collectionPrefix: '',
         autoSync: true,
         status: 'connected' as const,
+        dbMode: 'postgres' as const,
+        persistent: true,
         lastError: null,
         lastTestedAt: null,
         lastSyncedAt: null,
@@ -2533,6 +2830,8 @@ function buildMongoStatusResponse(
       collectionPrefix: scope === 'platform' ? '' : `org_${tenantId}_`,
       autoSync: true,
       status: 'disconnected' as const,
+      dbMode: 'postgres' as const,
+      persistent: true,
       lastError: null,
       lastTestedAt: null,
       lastSyncedAt: null,
@@ -2559,6 +2858,8 @@ function buildMongoStatusResponse(
     collectionPrefix: row.collectionPrefix,
     autoSync: row.autoSync,
     status: row.status as 'connected' | 'error' | 'disconnected',
+    dbMode: 'postgres' as const,
+    persistent: true,
     lastError: row.lastError,
     lastTestedAt: row.lastTestedAt ? row.lastTestedAt.toISOString() : null,
     lastSyncedAt: row.lastSyncedAt ? row.lastSyncedAt.toISOString() : null,
@@ -2569,7 +2870,7 @@ function buildMongoStatusResponse(
 async function resolveTargetMongoUri(
   suppliedUri: string,
   row: typeof mongoIntegrations.$inferSelect | null,
-  scope: 'platform' | 'tenant'
+  _scope: 'platform' | 'tenant'
 ): Promise<string | null> {
   const cleanedSupplied = sanitizeMongoUriInput(suppliedUri);
   if (cleanedSupplied) {
@@ -2579,10 +2880,8 @@ async function resolveTargetMongoUri(
     const decrypted = tryDecryptDocumentPayload(row.encryptedUri);
     if (decrypted) return sanitizeMongoUriInput(decrypted);
   }
-  if (scope === 'platform') {
-    const envUri = getEnvMongoUri();
-    if (envUri) return envUri;
-  }
+  const envUri = getEnvMongoUri();
+  if (envUri) return envUri;
   return null;
 }
 
@@ -2990,33 +3289,40 @@ app.post('/api/admin/integrations/mongodb/sync', requireAuth, requireAdmin, asyn
     }
     const existing = await getIntegrationRow('tenant', tenantId);
     const uri = await resolveTargetMongoUri('', existing, 'tenant');
-    if (!uri || !existing) {
+    if (!uri) {
       return res.status(400).json({ error: 'MongoDB is not connected for this organization yet.' });
     }
 
+    const dbName = existing?.databaseName || process.env.MONGODB_DB_NAME || 'banglabank_recruitment';
+    const prefix = existing?.collectionPrefix || '';
+
     const syncStats = await syncDataToMongo({
       uri,
-      databaseName: existing.databaseName,
-      collectionPrefix: existing.collectionPrefix,
+      databaseName: dbName,
+      collectionPrefix: prefix,
       tenantId,
     });
 
-    const [updated] = await db
-      .update(mongoIntegrations)
-      .set({
-        status: 'connected',
-        lastError: null,
-        lastSyncedAt: new Date(),
-        lastSyncSummary: JSON.stringify(syncStats),
-        updatedAt: new Date(),
-      })
-      .where(eq(mongoIntegrations.id, existing.id))
-      .returning();
+    if (existing) {
+      const [updated] = await db
+        .update(mongoIntegrations)
+        .set({
+          status: 'connected',
+          lastError: null,
+          lastSyncedAt: new Date(),
+          lastSyncSummary: JSON.stringify(syncStats),
+          updatedAt: new Date(),
+        })
+        .where(eq(mongoIntegrations.id, existing.id))
+        .returning();
 
-    res.json({
-      syncStats,
-      integration: buildMongoStatusResponse(updated, 'tenant', tenantId),
-    });
+      return res.json({
+        syncStats,
+        integration: buildMongoStatusResponse(updated, 'tenant', tenantId),
+      });
+    }
+
+    res.json({ syncStats });
   } catch (error) {
     res.status(500).json({ error: formatMongoError(error) });
   }

@@ -1,7 +1,10 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import {
   AlertCircle,
+  AlertTriangle,
+  Check,
   CheckCircle2,
+  Copy,
   Database,
   Eye,
   EyeOff,
@@ -82,6 +85,8 @@ export const MongoConnectDialog: React.FC<MongoConnectDialogProps> = ({
   const [confirmDisconnect, setConfirmDisconnect] = useState(false);
   const [showGuide, setShowGuide] = useState(true);
   const [sessionExpired, setSessionExpired] = useState(false);
+  const [lastEnteredUri, setLastEnteredUri] = useState('');
+  const [copiedEnv, setCopiedEnv] = useState(false);
 
   const [feedback, setFeedback] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
 
@@ -189,6 +194,7 @@ export const MongoConnectDialog: React.FC<MongoConnectDialogProps> = ({
     setSessionExpired(false);
     const cleanedUri = cleanMongoUriInput(uri);
     if (cleanedUri !== uri) setUri(cleanedUri);
+    if (cleanedUri) setLastEnteredUri(cleanedUri);
     try {
       const res = await fetch(`${baseEndpoint}/save`, {
         method: 'POST',
@@ -395,6 +401,17 @@ export const MongoConnectDialog: React.FC<MongoConnectDialogProps> = ({
                   <span className="font-mono-tabular text-[var(--text-muted)]">
                     · DB: {statusData.databaseName}
                   </span>
+                  {statusData.persistent === false ? (
+                    <span className="inline-flex items-center gap-1 rounded bg-amber-500/15 px-2 py-0.5 text-[10px] font-bold text-amber-700">
+                      <AlertTriangle className="h-3 w-3" />
+                      {isBn ? 'অস্থায়ী সেশন মেমোরি (Netlify Env প্রয়োজন)' : 'Session RAM — Add Netlify Env Var'}
+                    </span>
+                  ) : (
+                    <span className="inline-flex items-center gap-1 rounded bg-[#00684A]/15 px-2 py-0.5 text-[10px] font-bold text-[#00684A]">
+                      <ShieldCheck className="h-3 w-3" />
+                      {isBn ? 'স্থায়ী ডাটাবেস সক্রিয়' : 'Permanent DB Active'}
+                    </span>
+                  )}
                 </div>
                 <p className="font-mono-tabular text-[11px] text-[var(--text-secondary)]">
                   URI: {statusData.maskedUri}
@@ -465,6 +482,56 @@ export const MongoConnectDialog: React.FC<MongoConnectDialogProps> = ({
             </div>
           )}
         </div>
+
+        {/* Netlify Ephemeral RAM Warning & Permanent Env Helper */}
+        {statusData && statusData.persistent === false && (
+          <div className="mt-4 rounded-xl border border-amber-500/40 bg-amber-500/10 p-4 text-xs text-amber-950">
+            <div className="flex flex-wrap items-start justify-between gap-3">
+              <div className="flex-1 space-y-1.5">
+                <p className="flex items-center gap-1.5 font-bold text-amber-900">
+                  <AlertTriangle className="h-4 w-4 shrink-0 text-amber-700" />
+                  <span>
+                    {isBn
+                      ? '৫–১০ মিনিট পর রিসেট স্থায়ীভাবে বন্ধ করতে Netlify Environment Variable সেট করুন'
+                      : 'Permanent Fix: Set MONGODB_URI in Netlify Environment Variables to prevent 5–10 min resets'}
+                  </span>
+                </p>
+                <p className="leading-relaxed text-amber-900/90">
+                  {isBn
+                    ? 'Netlify সার্ভার প্রতি ৫–১০ মিনিট পর পর রিস্টার্ট হয়। ডায়ালগ বক্সে সেভ করলে এখনই MongoDB-তে ডাটা চলে যাবে, কিন্তু স্থায়ীভাবে ধরে রাখতে আপনার Netlify Dashboard → Site configuration → Environment variables-এ Key: MONGODB_URI এবং Value হিসেবে আপনার MongoDB Atlas URI বসিয়ে Trigger Deploy দিন। এরপর আর কখনোই URI দিতে হবে না এবং ডাটা রিসেট হবে না।'
+                    : 'Netlify restarts serverless functions after 5–10 min of idle time. Saving here activates live MongoDB for this active server instance immediately, but to keep every edit permanent across restarts, add Key: MONGODB_URI in Netlify → Site configuration → Environment variables and trigger a redeploy.'}
+                </p>
+              </div>
+              {(lastEnteredUri || cleanMongoUriInput(uri)) && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    const valueToCopy = lastEnteredUri || cleanMongoUriInput(uri);
+                    navigator.clipboard?.writeText(valueToCopy);
+                    setCopiedEnv(true);
+                    setTimeout(() => setCopiedEnv(false), 2500);
+                  }}
+                  className="inline-flex min-h-[38px] shrink-0 items-center gap-1.5 rounded-lg border border-amber-700/40 bg-white px-3 text-xs font-bold text-amber-900 hover:bg-amber-50"
+                >
+                  {copiedEnv ? (
+                    <Check className="h-3.5 w-3.5 text-[#00684A]" />
+                  ) : (
+                    <Copy className="h-3.5 w-3.5" />
+                  )}
+                  <span>
+                    {copiedEnv
+                      ? isBn
+                        ? 'কপি হয়েছে!'
+                        : 'Copied!'
+                      : isBn
+                      ? 'Netlify-এর জন্য URI কপি করুন'
+                      : 'Copy MONGODB_URI for Netlify Env'}
+                  </span>
+                </button>
+              )}
+            </div>
+          </div>
+        )}
 
         {/* Feedback Banner */}
         {feedback && (

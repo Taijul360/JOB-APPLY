@@ -6,12 +6,16 @@ import {
   ArrowRight,
   CheckCircle2,
   CreditCard,
+  Eye,
+  FileText,
   Lock,
   Plus,
   RefreshCw,
   Shield,
   Trash2,
   Upload,
+  X,
+  ZoomIn,
 } from 'lucide-react';
 import { copy } from '../shared/i18n';
 import type {
@@ -121,8 +125,13 @@ export const ApplicationWizard: React.FC<ApplicationWizardProps> = ({
 
   // Step 4
   const [docs, setDocs] = useState<Record<string, DocumentMeta>>({});
-  const [photoPreview, setPhotoPreview] = useState<string | null>(null);
-  const [signaturePreview, setSignaturePreview] = useState<string | null>(null);
+  const [docPreviews, setDocPreviews] = useState<Record<string, string>>({});
+  const [previewDocModal, setPreviewDocModal] = useState<{
+    label: string;
+    mimeType: string;
+    dataUri: string;
+    fileName: string;
+  } | null>(null);
   const [uploadingType, setUploadingType] = useState<string | null>(null);
 
   // Step 5
@@ -229,10 +238,15 @@ export const ApplicationWizard: React.FC<ApplicationWizardProps> = ({
                 if (Array.isArray(parsedExp)) setExperience(parsedExp);
               }
               const docMap: Record<string, DocumentMeta> = {};
+              const previewMap: Record<string, string> = {};
               for (const d of data.documents || []) {
                 docMap[d.docType] = d;
+                if (typeof d.dataUri === 'string' && d.dataUri) {
+                  previewMap[d.docType] = d.dataUri;
+                }
               }
               setDocs(docMap);
+              setDocPreviews(previewMap);
               if (app.paymentMethod) setPaymentMethod(app.paymentMethod);
               setSenderNumber(app.senderNumber || '');
               setTrxId(app.trxId || '');
@@ -423,7 +437,7 @@ export const ApplicationWizard: React.FC<ApplicationWizardProps> = ({
   };
 
   const handleUploadDoc = (
-    docType: 'photo' | 'signature' | 'nid' | 'certificate' | 'cv',
+    docType: 'photo' | 'signature' | 'nid_front' | 'nid_back' | 'certificate' | 'cv',
     file: File
   ) => {
     if (!draftToken) return;
@@ -434,7 +448,23 @@ export const ApplicationWizard: React.FC<ApplicationWizardProps> = ({
       ? ['image/jpeg', 'image/png', 'image/webp']
       : ['image/jpeg', 'image/png', 'image/webp', 'application/pdf'];
 
-    if (!allowed.includes(file.type)) {
+    const rawMime = String(file.type || '').toLowerCase();
+    const ext = file.name.split('.').pop()?.toLowerCase() || '';
+    const resolvedMime =
+      rawMime === 'image/jpg'
+        ? 'image/jpeg'
+        : rawMime ||
+          (ext === 'jpg' || ext === 'jpeg'
+            ? 'image/jpeg'
+            : ext === 'png'
+            ? 'image/png'
+            : ext === 'webp'
+            ? 'image/webp'
+            : ext === 'pdf'
+            ? 'application/pdf'
+            : '');
+
+    if (!allowed.includes(resolvedMime)) {
       setErrorMsg(
         isImgOnly
           ? `${docType === 'photo' ? 'Passport photo' : 'Signature'} must be JPG, PNG, or WebP.`
@@ -452,22 +482,21 @@ export const ApplicationWizard: React.FC<ApplicationWizardProps> = ({
     reader.onload = async () => {
       try {
         const dataUri = String(reader.result || '');
-        const base64Data = dataUri.split(',')[1] || '';
+        const base64Data = dataUri.includes(',') ? dataUri.split(',')[1] || '' : dataUri;
         const res = await fetch(`/api/applications/${draftToken}/documents`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
             docType,
             fileName: file.name,
-            mimeType: file.type,
+            mimeType: resolvedMime,
             base64Data,
           }),
         });
         const data = await res.json();
         if (!res.ok) throw new Error(data.error || 'Upload failed');
         setDocs((prev) => ({ ...prev, [docType]: data.document }));
-        if (docType === 'photo') setPhotoPreview(dataUri);
-        if (docType === 'signature') setSignaturePreview(dataUri);
+        setDocPreviews((prev) => ({ ...prev, [docType]: data.document?.dataUri || dataUri }));
         setLastSavedText(t.autoSaved);
       } catch (err: any) {
         setErrorMsg(err.message);
@@ -489,7 +518,7 @@ export const ApplicationWizard: React.FC<ApplicationWizardProps> = ({
         body: JSON.stringify({}),
       });
       const data = await res.json();
-      if (!res.ok) throw new Error(data.error || 'Upload all 5 required documents');
+      if (!res.ok) throw new Error(data.error || 'Please upload all 6 required documents');
       setMaxStepReached((prev) => Math.max(prev, 5));
       transitionToStep(5);
       setLastSavedText(t.autoSaved);
@@ -1255,17 +1284,27 @@ export const ApplicationWizard: React.FC<ApplicationWizardProps> = ({
               <h2 className="text-xl font-bold text-[var(--text-primary)]">{t.step3}</h2>
             </div>
 
-            {/* Education Repeatable List */}
+            {/* Education Repeatable List (All Academic Degrees) */}
             <div className="space-y-3">
-              <div className="flex items-center justify-between">
-                <h3 className="text-sm font-bold text-[var(--text-primary)]">{t.educationSection}</h3>
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <h3 className="text-sm font-bold text-[var(--text-primary)]">
+                    {t.educationSection} ({education.length})
+                  </h3>
+                  <p className="text-xs text-[var(--text-muted)]">
+                    {lang === 'bn'
+                      ? 'এসএসসি, এইচএসসি, অনার্স/স্নাতক ও মাস্টার্স সহ আপনার সবগুলো শিক্ষাগত যোগ্যতা যোগ করুন।'
+                      : 'Add all academic qualifications such as SSC, HSC/Diploma, Bachelor/Honours, and Master’s.'}
+                  </p>
+                </div>
                 <button
                   type="button"
+                  disabled={education.length >= 20}
                   onClick={() =>
                     setEducation((prev) => [
                       ...prev,
                       {
-                        id: `edu-${Date.now()}`,
+                        id: `edu-${Date.now()}-${prev.length}`,
                         degree: '',
                         institution: '',
                         subject: '',
@@ -1274,11 +1313,51 @@ export const ApplicationWizard: React.FC<ApplicationWizardProps> = ({
                       },
                     ])
                   }
-                  className="inline-flex min-h-[40px] items-center gap-1.5 rounded-lg border border-[var(--border-hairline)] px-3 text-xs font-semibold text-[var(--brand-primary)] hover:bg-[var(--surface-subtle)]"
+                  className="inline-flex min-h-[40px] items-center gap-1.5 rounded-lg border border-[var(--brand-primary)] bg-[var(--brand-primary)]/5 px-3 text-xs font-bold text-[var(--brand-primary)] hover:bg-[var(--brand-primary)]/10 disabled:opacity-50"
                 >
                   <Plus className="h-4 w-4" />
                   <span>{t.addEducation}</span>
                 </button>
+              </div>
+
+              {/* Quick-add degree presets */}
+              <div className="flex flex-wrap items-center gap-1.5">
+                <span className="text-[11px] font-semibold text-[var(--text-muted)]">
+                  {lang === 'bn' ? 'দ্রুত যোগ করুন:' : 'Quick Add:'}
+                </span>
+                {[
+                  { label: '+ SSC / Equivalent', value: 'SSC / Dakhil' },
+                  { label: '+ HSC / Diploma', value: 'HSC / Alim / Diploma' },
+                  { label: '+ Bachelor / Honours', value: 'Bachelor / BBA / B.Sc' },
+                  { label: '+ Master’s / MBA', value: 'Master’s / MBA / M.Sc' },
+                ].map((preset) => (
+                  <button
+                    key={preset.value}
+                    type="button"
+                    disabled={education.length >= 20}
+                    onClick={() =>
+                      setEducation((prev) => {
+                        if (prev.length === 1 && !prev[0].degree && !prev[0].institution) {
+                          return [{ ...prev[0], degree: preset.value }];
+                        }
+                        return [
+                          ...prev,
+                          {
+                            id: `edu-${Date.now()}-${prev.length}`,
+                            degree: preset.value,
+                            institution: '',
+                            subject: '',
+                            passingYear: '',
+                            result: '',
+                          },
+                        ];
+                      })
+                    }
+                    className="rounded-lg border border-[var(--border-hairline)] bg-[var(--surface-subtle)] px-2.5 py-1 text-[11px] font-semibold text-[var(--text-primary)] hover:border-[var(--brand-primary)] hover:text-[var(--brand-primary)] disabled:opacity-50"
+                  >
+                    {preset.label}
+                  </button>
+                ))}
               </div>
 
               <AnimatePresence initial={false}>
@@ -1293,7 +1372,7 @@ export const ApplicationWizard: React.FC<ApplicationWizardProps> = ({
                   >
                   <div className="flex items-center justify-between">
                     <span className="text-xs font-semibold text-[var(--text-muted)]">
-                      #{idx + 1}
+                      {lang === 'bn' ? `ডিগ্রি #${idx + 1}` : `Qualification #${idx + 1}`}
                     </span>
                     {education.length > 1 && (
                       <button
@@ -1312,7 +1391,7 @@ export const ApplicationWizard: React.FC<ApplicationWizardProps> = ({
                     <input
                       type="text"
                       required
-                      placeholder={`${t.degree} *`}
+                      placeholder={`${t.degree} (e.g. SSC, HSC, BBA, MBA) *`}
                       value={entry.degree}
                       onChange={(e) =>
                         setEducation((prev) =>
@@ -1386,6 +1465,33 @@ export const ApplicationWizard: React.FC<ApplicationWizardProps> = ({
                   </motion.div>
                 ))}
               </AnimatePresence>
+
+              {education.length < 20 && (
+                <button
+                  type="button"
+                  onClick={() =>
+                    setEducation((prev) => [
+                      ...prev,
+                      {
+                        id: `edu-${Date.now()}-${prev.length}`,
+                        degree: '',
+                        institution: '',
+                        subject: '',
+                        passingYear: '',
+                        result: '',
+                      },
+                    ])
+                  }
+                  className="flex min-h-[42px] w-full items-center justify-center gap-2 rounded-xl border border-dashed border-[var(--brand-primary)]/60 bg-[var(--surface-subtle)] text-xs font-bold text-[var(--brand-primary)] hover:bg-[var(--brand-primary)]/5"
+                >
+                  <Plus className="h-4 w-4" />
+                  <span>
+                    {lang === 'bn'
+                      ? 'আরও একটি শিক্ষাগত যোগ্যতা যোগ করুন (SSC / HSC / Honours / Masters)'
+                      : 'Add Another Qualification (SSC / HSC / Honours / Master’s)'}
+                  </span>
+                </button>
+              )}
             </div>
 
             {/* Experience Repeatable List */}
@@ -1541,7 +1647,7 @@ export const ApplicationWizard: React.FC<ApplicationWizardProps> = ({
           </form>
         )}
 
-        {/* STEP 4: Document Upload (AES-256 Encrypted) */}
+        {/* STEP 4: Document Upload (AES-256 Encrypted, Dual-Side NID, Full Image/PDF Previews) */}
         {step === 4 && (
           <div className="space-y-6">
             <div>
@@ -1550,6 +1656,13 @@ export const ApplicationWizard: React.FC<ApplicationWizardProps> = ({
                 <Shield className="mt-0.5 h-4 w-4 shrink-0 text-[var(--brand-primary)]" />
                 <p>{t.encryptionNotice}</p>
               </div>
+              {docs.nid && (!docs.nid_front || !docs.nid_back) && (
+                <div className="mt-2 rounded-xl border border-amber-500/35 bg-amber-500/10 px-3.5 py-2.5 text-xs font-medium text-amber-900">
+                  {lang === 'bn'
+                    ? 'আপনার পূর্ববর্তী ড্রাফটে একক NID ফাইল সংরক্ষিত আছে। চাইলে এখনই সামনের ও পেছনের অংশ আলাদাভাবে আপলোড করতে পারবেন।'
+                    : 'A legacy single NID file is present in your draft; you can upload Front and Back sides separately below.'}
+                </div>
+              )}
             </div>
 
             <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
@@ -1557,12 +1670,24 @@ export const ApplicationWizard: React.FC<ApplicationWizardProps> = ({
                 [
                   { type: 'photo', label: t.docPhoto, accept: 'image/jpeg,image/png,image/webp' },
                   { type: 'signature', label: t.docSignature, accept: 'image/jpeg,image/png,image/webp' },
-                  { type: 'nid', label: t.docNid, accept: 'image/jpeg,image/png,image/webp,application/pdf' },
+                  { type: 'nid_front', label: t.docNidFront, accept: 'image/jpeg,image/png,image/webp,application/pdf' },
+                  { type: 'nid_back', label: t.docNidBack, accept: 'image/jpeg,image/png,image/webp,application/pdf' },
                   { type: 'certificate', label: t.docCert, accept: 'image/jpeg,image/png,image/webp,application/pdf' },
                   { type: 'cv', label: t.docCv, accept: 'image/jpeg,image/png,image/webp,application/pdf' },
                 ] as const
               ).map((item) => {
                 const uploaded = docs[item.type];
+                const previewUri = docPreviews[item.type];
+                const isImagePreview = Boolean(
+                  previewUri &&
+                    (uploaded?.mimeType?.startsWith('image/') ||
+                      previewUri.startsWith('data:image/'))
+                );
+                const isPdfPreview = Boolean(
+                  previewUri &&
+                    (uploaded?.mimeType === 'application/pdf' ||
+                      previewUri.startsWith('data:application/pdf'))
+                );
                 const isBusy = uploadingType === item.type;
                 return (
                   <div
@@ -1573,20 +1698,57 @@ export const ApplicationWizard: React.FC<ApplicationWizardProps> = ({
                       <p className="text-sm font-semibold text-[var(--text-primary)]">
                         {item.label} *
                       </p>
-                      {item.type === 'photo' && photoPreview && (
-                        <img
-                          src={photoPreview}
-                          alt="Applicant passport preview"
-                          className="mt-3 h-24 w-20 rounded-lg border border-[var(--border-hairline)] object-cover"
-                        />
+
+                      {isImagePreview && previewUri && (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setPreviewDocModal({
+                              label: item.label,
+                              mimeType: uploaded?.mimeType || 'image/jpeg',
+                              dataUri: previewUri,
+                              fileName: uploaded?.fileName || `${item.type}.jpg`,
+                            })
+                          }
+                          className="group relative mt-3 block w-full overflow-hidden rounded-lg border border-[var(--border-hairline)] bg-white text-left"
+                        >
+                          <img
+                            src={previewUri}
+                            alt={item.label}
+                            className={`w-full ${
+                              item.type === 'photo'
+                                ? 'mx-auto h-32 w-28 object-cover'
+                                : item.type === 'signature'
+                                ? 'h-16 object-contain p-1.5'
+                                : 'h-32 object-contain p-1.5'
+                            }`}
+                          />
+                          <span className="absolute right-2 bottom-2 inline-flex items-center gap-1 rounded bg-black/70 px-2 py-0.5 text-[10px] font-semibold text-white">
+                            <ZoomIn className="h-3 w-3" />
+                            <span>{lang === 'bn' ? 'বড় করে দেখুন' : 'Preview'}</span>
+                          </span>
+                        </button>
                       )}
-                      {item.type === 'signature' && signaturePreview && (
-                        <img
-                          src={signaturePreview}
-                          alt="Applicant signature preview"
-                          className="mt-3 h-12 w-36 rounded-lg border border-[var(--border-hairline)] bg-white object-contain p-1"
-                        />
+
+                      {isPdfPreview && previewUri && (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setPreviewDocModal({
+                              label: item.label,
+                              mimeType: 'application/pdf',
+                              dataUri: previewUri,
+                              fileName: uploaded?.fileName || `${item.type}.pdf`,
+                            })
+                          }
+                          className="mt-3 inline-flex min-h-[38px] items-center gap-2 rounded-lg border border-[var(--border-hairline)] bg-[var(--surface-subtle)] px-3 text-xs font-semibold text-[var(--brand-primary)] hover:bg-[var(--border-hairline)]"
+                        >
+                          <FileText className="h-4 w-4" />
+                          <span>{lang === 'bn' ? 'PDF প্রিভিউ দেখুন' : 'Preview PDF Document'}</span>
+                          <Eye className="h-3.5 w-3.5" />
+                        </button>
                       )}
+
                       {uploaded && (
                         <motion.div
                           key={uploaded.fileName}
@@ -1839,17 +2001,74 @@ export const ApplicationWizard: React.FC<ApplicationWizardProps> = ({
                 <div>
                   <span className="text-xs text-[var(--text-muted)]">{t.step4}</span>
                   <p className="font-semibold text-[var(--status-success)]">
-                    {Object.keys(docs).length}/5 {t.uploaded}
+                    {Object.keys(docs).length}/6 {t.uploaded}
                   </p>
                 </div>
               </div>
+
+              {Object.keys(docs).length > 0 && (
+                <div className="p-4">
+                  <p className="mb-2.5 text-xs font-semibold text-[var(--brand-primary)]">
+                    {t.step4}
+                  </p>
+                  <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-3 md:grid-cols-6">
+                    {[
+                      { key: 'photo', label: t.docPhoto },
+                      { key: 'signature', label: t.docSignature },
+                      { key: 'nid_front', label: t.docNidFront },
+                      { key: 'nid_back', label: t.docNidBack },
+                      { key: 'certificate', label: t.docCert },
+                      { key: 'cv', label: t.docCv },
+                    ].map((slot) => {
+                      const docMeta = docs[slot.key];
+                      const pUri = docPreviews[slot.key];
+                      if (!docMeta) return null;
+                      const isImg =
+                        docMeta.mimeType?.startsWith('image/') ||
+                        pUri?.startsWith('data:image/');
+                      return (
+                        <button
+                          key={slot.key}
+                          type="button"
+                          onClick={() =>
+                            pUri &&
+                            setPreviewDocModal({
+                              label: slot.label,
+                              mimeType: docMeta.mimeType,
+                              dataUri: pUri,
+                              fileName: docMeta.fileName,
+                            })
+                          }
+                          className="rounded-lg border border-[var(--border-hairline)] bg-[var(--surface-subtle)]/50 p-2 text-left hover:border-[var(--brand-primary)]"
+                        >
+                          <p className="truncate text-[10px] font-bold text-[var(--text-primary)]">
+                            {slot.label}
+                          </p>
+                          {isImg && pUri ? (
+                            <img
+                              src={pUri}
+                              alt={slot.label}
+                              className="mt-1.5 h-16 w-full rounded bg-white object-contain p-0.5"
+                            />
+                          ) : (
+                            <div className="mt-1.5 flex h-16 items-center justify-center rounded bg-white text-[11px] font-semibold text-[var(--brand-primary)]">
+                              <FileText className="mr-1 h-3.5 w-3.5" />
+                              PDF
+                            </div>
+                          )}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
 
               <div className="p-4 text-sm">
                 <p className="text-xs font-semibold text-[var(--brand-primary)]">{t.step3}</p>
                 <ul className="mt-2 space-y-1">
                   {education.map((e) => (
                     <li key={e.id} className="text-xs text-[var(--text-secondary)]">
-                      {e.degree} — {e.institution} ({e.passingYear}) · {e.result}
+                      {e.degree} ({e.subject}) — {e.institution} ({e.passingYear}) · {e.result}
                     </li>
                   ))}
                 </ul>
@@ -1976,6 +2195,48 @@ export const ApplicationWizard: React.FC<ApplicationWizardProps> = ({
           )}
         </div>
       </div>
+      {/* Document Preview Lightbox Modal */}
+      {previewDocModal && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4"
+          role="dialog"
+          aria-modal="true"
+        >
+          <div className="card-surface flex max-h-[90vh] w-full max-w-3xl flex-col overflow-hidden p-4">
+            <div className="flex items-center justify-between border-b border-[var(--border-hairline)] pb-3">
+              <div>
+                <p className="text-sm font-bold text-[var(--text-primary)]">
+                  {previewDocModal.label}
+                </p>
+                <p className="text-xs text-[var(--text-muted)]">{previewDocModal.fileName}</p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setPreviewDocModal(null)}
+                className="min-h-[38px] min-w-[38px] rounded-lg p-1.5 text-[var(--text-muted)] hover:bg-[var(--surface-subtle)]"
+              >
+                <X className="h-5 w-5" />
+              </button>
+            </div>
+            <div className="mt-3 flex-1 overflow-auto rounded-lg bg-[var(--surface-subtle)] p-2">
+              {previewDocModal.mimeType.startsWith('image/') ||
+              previewDocModal.dataUri.startsWith('data:image/') ? (
+                <img
+                  src={previewDocModal.dataUri}
+                  alt={previewDocModal.fileName}
+                  className="mx-auto max-h-[70vh] w-auto rounded object-contain"
+                />
+              ) : (
+                <iframe
+                  src={previewDocModal.dataUri}
+                  title={previewDocModal.fileName}
+                  className="h-[70vh] w-full rounded bg-white"
+                />
+              )}
+            </div>
+          </div>
+        </div>
+      )}
     </div>
     </MotionConfig>
   );

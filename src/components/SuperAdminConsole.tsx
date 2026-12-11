@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   Activity,
+  AlertTriangle,
   Briefcase,
   Building2,
   CalendarPlus,
@@ -13,6 +14,7 @@ import {
   Globe,
   LogOut,
   Plus,
+  RefreshCw,
   RotateCcw,
   Search,
   Shield,
@@ -23,7 +25,14 @@ import {
   X,
 } from 'lucide-react';
 import { copy } from '../shared/i18n';
-import type { JobPost, Lang, MongoIntegrationStatus, PaymentChannel, Tenant } from '../shared/types';
+import type {
+  CircularStatus,
+  JobPost,
+  Lang,
+  MongoIntegrationStatus,
+  PaymentChannel,
+  Tenant,
+} from '../shared/types';
 import { MongoConnectDialog } from './MongoConnectDialog';
 
 interface SuperAdminConsoleProps {
@@ -208,6 +217,52 @@ export const SuperAdminConsole: React.FC<SuperAdminConsoleProps> = ({
   const [inspectorLoading, setInspectorLoading] = useState(false);
   const [mongoDialogOpen, setMongoDialogOpen] = useState(false);
   const [mongoStatus, setMongoStatus] = useState<MongoIntegrationStatus | null>(null);
+  const [mongoSyncBusy, setMongoSyncBusy] = useState(false);
+
+  // Super Admin Circular Modal inside Organization Inspector
+  const [orgJobModalOpen, setOrgJobModalOpen] = useState(false);
+  const [orgJobTenantId, setOrgJobTenantId] = useState<number | null>(null);
+  const [orgJobError, setOrgJobError] = useState<string | null>(null);
+  const [orgJobForm, setOrgJobForm] = useState<{
+    id?: number;
+    code: string;
+    titleBn: string;
+    titleEn: string;
+    departmentBn: string;
+    departmentEn: string;
+    circularSummaryBn: string;
+    circularSummaryEn: string;
+    educationReqBn: string;
+    educationReqEn: string;
+    experienceReqBn: string;
+    experienceReqEn: string;
+    ageLimitBn: string;
+    ageLimitEn: string;
+    salaryRangeBn: string;
+    salaryRangeEn: string;
+    vacancies: number;
+    deadlineDate: string;
+    circularStatus: CircularStatus;
+  }>({
+    code: '',
+    titleBn: '',
+    titleEn: '',
+    departmentBn: '',
+    departmentEn: '',
+    circularSummaryBn: '',
+    circularSummaryEn: '',
+    educationReqBn: '',
+    educationReqEn: '',
+    experienceReqBn: '',
+    experienceReqEn: '',
+    ageLimitBn: 'সর্বোচ্চ ৩০ বছর',
+    ageLimitEn: 'Maximum 30 years',
+    salaryRangeBn: 'আলোচনা সাপেক্ষে',
+    salaryRangeEn: 'Negotiable',
+    vacancies: 10,
+    deadlineDate: new Date(Date.now() + 21 * 86400000).toISOString().slice(0, 10),
+    circularStatus: 'active',
+  });
 
   const loadOrgs = useCallback(async () => {
     setLoading(true);
@@ -514,6 +569,172 @@ export const SuperAdminConsole: React.FC<SuperAdminConsoleProps> = ({
     }
   };
 
+  const handleQuickSyncMongo = async () => {
+    setMongoSyncBusy(true);
+    setFeedback(null);
+    try {
+      const res = await fetch('/api/super-admin/integrations/mongodb/sync', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({}),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        setFeedback({ type: 'err', text: data.error || 'MongoDB sync failed.' });
+      } else {
+        if (data.integration) setMongoStatus(data.integration);
+        const s = data.syncStats;
+        setFeedback({
+          type: 'ok',
+          text:
+            lang === 'bn'
+              ? `MongoDB সিঙ্ক সম্পন্ন (${s?.tenantsSynced ?? 0} প্রতিষ্ঠান, ${s?.jobsSynced ?? 0} সার্কুলার, ${s?.applicationsSynced ?? 0} আবেদন)।`
+              : `Synced to MongoDB (${s?.tenantsSynced ?? 0} orgs, ${s?.jobsSynced ?? 0} circulars, ${s?.applicationsSynced ?? 0} applications).`,
+        });
+      }
+    } finally {
+      setMongoSyncBusy(false);
+    }
+  };
+
+  const openCreateOrgJob = (tenantId: number) => {
+    setOrgJobTenantId(tenantId);
+    setOrgJobError(null);
+    setOrgJobForm({
+      code: '',
+      titleBn: '',
+      titleEn: '',
+      departmentBn: '',
+      departmentEn: '',
+      circularSummaryBn: '',
+      circularSummaryEn: '',
+      educationReqBn: '',
+      educationReqEn: '',
+      experienceReqBn: '',
+      experienceReqEn: '',
+      ageLimitBn: 'সর্বোচ্চ ৩০ বছর',
+      ageLimitEn: 'Maximum 30 years',
+      salaryRangeBn: 'আলোচনা সাপেক্ষে',
+      salaryRangeEn: 'Negotiable',
+      vacancies: 10,
+      deadlineDate: new Date(Date.now() + 21 * 86400000).toISOString().slice(0, 10),
+      circularStatus: 'active',
+    });
+    setOrgJobModalOpen(true);
+  };
+
+  const openEditOrgJob = (tenantId: number, job: JobPost) => {
+    setOrgJobTenantId(tenantId);
+    setOrgJobError(null);
+    setOrgJobForm({
+      id: job.id,
+      code: job.code,
+      titleBn: job.titleBn,
+      titleEn: job.titleEn,
+      departmentBn: job.departmentBn,
+      departmentEn: job.departmentEn,
+      circularSummaryBn: job.circularSummaryBn,
+      circularSummaryEn: job.circularSummaryEn,
+      educationReqBn: job.educationReqBn,
+      educationReqEn: job.educationReqEn,
+      experienceReqBn: job.experienceReqBn,
+      experienceReqEn: job.experienceReqEn,
+      ageLimitBn: job.ageLimitBn,
+      ageLimitEn: job.ageLimitEn,
+      salaryRangeBn: job.salaryRangeBn,
+      salaryRangeEn: job.salaryRangeEn,
+      vacancies: job.vacancies,
+      deadlineDate: job.deadlineDate,
+      circularStatus: job.circularStatus || (job.isActive ? 'active' : 'paused'),
+    });
+    setOrgJobModalOpen(true);
+  };
+
+  const handleSaveOrgJob = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!orgJobTenantId) return;
+    setBusy(true);
+    setOrgJobError(null);
+    try {
+      const isEdit = Boolean(orgJobForm.id);
+      const url = isEdit
+        ? `/api/super-admin/jobs/${orgJobForm.id}`
+        : `/api/super-admin/tenants/${orgJobTenantId}/jobs`;
+      const res = await fetch(url, {
+        method: isEdit ? 'PATCH' : 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({
+          ...orgJobForm,
+          vacancies: Number(orgJobForm.vacancies),
+          circularStatus: orgJobForm.circularStatus,
+          isActive: orgJobForm.circularStatus === 'active',
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        setOrgJobError(data.error || 'Failed to save circular.');
+      } else {
+        setOrgJobModalOpen(false);
+        await openInspector(orgJobTenantId);
+        await loadOrgs();
+        await onPublicPortalChanged();
+      }
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleOrgJobStatusChange = async (
+    tenantId: number,
+    jobId: number,
+    status: CircularStatus
+  ) => {
+    setBusy(true);
+    try {
+      const res = await fetch(`/api/super-admin/jobs/${jobId}`, {
+        method: 'PATCH',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({
+          circularStatus: status,
+          isActive: status === 'active',
+        }),
+      });
+      if (res.ok) {
+        await openInspector(tenantId);
+        await loadOrgs();
+        await onPublicPortalChanged();
+      }
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleDeleteOrgJob = async (tenantId: number, jobId: number) => {
+    setBusy(true);
+    try {
+      const res = await fetch(`/api/super-admin/jobs/${jobId}`, {
+        method: 'DELETE',
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      if (res.ok) {
+        await openInspector(tenantId);
+        await loadOrgs();
+        await onPublicPortalChanged();
+      }
+    } finally {
+      setBusy(false);
+    }
+  };
+
   return (
     <div className="mx-auto max-w-[1360px] space-y-6 px-4 py-8 sm:px-6">
       {/* Header Bar */}
@@ -531,19 +752,35 @@ export const SuperAdminConsole: React.FC<SuperAdminConsoleProps> = ({
         </div>
 
         <div className="flex flex-wrap items-center gap-2.5">
+          {mongoStatus?.configured && (
+            <button
+              type="button"
+              disabled={mongoSyncBusy}
+              onClick={handleQuickSyncMongo}
+              className="inline-flex min-h-[42px] items-center gap-1.5 rounded-[10px] border border-[#00684A] px-3.5 text-xs font-bold text-[#00684A] hover:bg-[#00684A]/10 disabled:opacity-50 whitespace-nowrap"
+            >
+              <RefreshCw className={`h-3.5 w-3.5 ${mongoSyncBusy ? 'animate-spin' : ''}`} />
+              <span>{lang === 'bn' ? '১-ক্লিক সিঙ্ক' : 'Sync MongoDB'}</span>
+            </button>
+          )}
+
           <button
             type="button"
             onClick={() => setMongoDialogOpen(true)}
             className={`inline-flex min-h-[42px] items-center gap-2 rounded-[10px] border px-4 text-xs font-semibold whitespace-nowrap ${
               mongoStatus?.configured && mongoStatus.status === 'connected'
-                ? 'border-[#00684A]/40 bg-[#00684A]/10 text-[#00684A] hover:bg-[#00684A]/15'
+                ? mongoStatus.persistent === false
+                  ? 'border-amber-500/50 bg-amber-500/10 text-amber-800 hover:bg-amber-500/15'
+                  : 'border-[#00684A]/40 bg-[#00684A]/10 text-[#00684A] hover:bg-[#00684A]/15'
                 : 'border-[var(--border-hairline)] text-[var(--text-primary)] hover:bg-[var(--surface-subtle)]'
             }`}
           >
             <Database className="h-3.5 w-3.5" />
             <span>
               {mongoStatus?.configured && mongoStatus.status === 'connected'
-                ? 'MongoDB Connected'
+                ? mongoStatus.persistent === false
+                  ? 'MongoDB Session (Set Env)'
+                  : 'MongoDB Connected'
                 : 'Connect MongoDB'}
             </span>
           </button>
@@ -606,6 +843,34 @@ export const SuperAdminConsole: React.FC<SuperAdminConsoleProps> = ({
           </button>
         </div>
       </div>
+
+      {/* Netlify Ephemeral Persistence Alert */}
+      {mongoStatus && mongoStatus.persistent === false && (
+        <div className="card-surface flex flex-wrap items-center justify-between gap-3 border-amber-500/40 bg-amber-500/10 p-4 text-xs text-amber-950">
+          <div className="flex items-start gap-2.5">
+            <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-700" />
+            <div>
+              <p className="font-bold text-amber-900">
+                {lang === 'bn'
+                  ? 'Netlify অস্থায়ী সেশন সতর্কতা: ৫–১০ মিনিট পর রিসেট বন্ধ করতে Netlify-তে MONGODB_URI সেট করুন'
+                  : 'Serverless Ephemeral Mode: Set MONGODB_URI in Netlify Environment Variables to make edits permanent'}
+              </p>
+              <p className="mt-0.5 text-amber-900/90">
+                {lang === 'bn'
+                  ? 'এখন সেভ করলে সরাসরি MongoDB-তে যাবে, তবে Netlify কনটেইনার ৫–১০ মিনিট পর রিস্টার্ট হলে URI আবার চাওয়া বন্ধ করতে Netlify → Environment variables-এ MONGODB_URI যোগ করে Redeploy করুন।'
+                  : 'Edits save directly while active, but adding Key: MONGODB_URI in Netlify Site Configuration → Environment Variables and redeploying makes every organization, circular, and applicant permanent across server restarts.'}
+              </p>
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={() => setMongoDialogOpen(true)}
+            className="min-h-[36px] rounded-lg border border-amber-700/40 bg-white px-3 text-xs font-bold text-amber-900 hover:bg-amber-50"
+          >
+            {lang === 'bn' ? 'সেটআপ ও কপি গাইড' : 'Open Setup & Copy URI'}
+          </button>
+        </div>
+      )}
 
       {/* Platform Executive KPI Row */}
       {platformStats && (
@@ -1318,11 +1583,21 @@ export const SuperAdminConsole: React.FC<SuperAdminConsoleProps> = ({
                     </div>
                   </div>
 
-                  {/* Job Circulars */}
+                  {/* Job Circulars (Unlimited + 3-State Status Controls) */}
                   <div>
-                    <h3 className="mb-2 text-xs font-bold uppercase tracking-wider text-[var(--text-muted)]">
-                      Circulars ({inspectorData.jobs.length})
-                    </h3>
+                    <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
+                      <h3 className="text-xs font-bold uppercase tracking-wider text-[var(--text-muted)]">
+                        Circulars ({inspectorData.jobs.length}) · Unlimited
+                      </h3>
+                      <button
+                        type="button"
+                        onClick={() => openCreateOrgJob(inspectorData.tenant.id)}
+                        className="inline-flex min-h-[34px] items-center gap-1.5 rounded-lg bg-[var(--brand-primary)] px-3 text-xs font-bold text-white hover:opacity-95"
+                      >
+                        <Plus className="h-3.5 w-3.5" />
+                        <span>Add Circular</span>
+                      </button>
+                    </div>
                     <div className="overflow-x-auto rounded-lg border border-[var(--border-hairline)]">
                       <table className="w-full text-left text-xs">
                         <thead>
@@ -1333,25 +1608,67 @@ export const SuperAdminConsole: React.FC<SuperAdminConsoleProps> = ({
                             <th className="px-3 py-2 font-semibold">Applicants</th>
                             <th className="px-3 py-2 font-semibold">Deadline</th>
                             <th className="px-3 py-2 font-semibold">Status</th>
+                            <th className="px-3 py-2 font-semibold text-right">Actions</th>
                           </tr>
                         </thead>
                         <tbody className="divide-y divide-[var(--border-hairline)]">
-                          {inspectorData.jobs.map((j) => (
-                            <tr key={j.id}>
-                              <td className="px-3 py-2 font-mono-tabular font-semibold">{j.code}</td>
-                              <td className="px-3 py-2 font-medium">{j.titleEn}</td>
-                              <td className="px-3 py-2 font-mono-tabular">{j.vacancies}</td>
-                              <td className="px-3 py-2 font-mono-tabular font-bold">{j.applicantCount}</td>
-                              <td className="px-3 py-2 font-mono-tabular">{j.deadlineDate}</td>
-                              <td className="px-3 py-2 font-semibold">
-                                {j.isActive ? (
-                                  <span className="text-[var(--status-success)]">Open</span>
-                                ) : (
-                                  <span className="text-[var(--text-muted)]">Closed</span>
-                                )}
-                              </td>
-                            </tr>
-                          ))}
+                          {inspectorData.jobs.map((j) => {
+                            const cStatus: CircularStatus =
+                              j.circularStatus || (j.isActive ? 'active' : 'paused');
+                            return (
+                              <tr key={j.id}>
+                                <td className="px-3 py-2 font-mono-tabular font-semibold">{j.code}</td>
+                                <td className="px-3 py-2 font-medium">{j.titleEn}</td>
+                                <td className="px-3 py-2 font-mono-tabular">{j.vacancies}</td>
+                                <td className="px-3 py-2 font-mono-tabular font-bold">{j.applicantCount}</td>
+                                <td className="px-3 py-2 font-mono-tabular">{j.deadlineDate}</td>
+                                <td className="px-3 py-2">
+                                  <select
+                                    disabled={busy}
+                                    value={cStatus}
+                                    onChange={(e) =>
+                                      handleOrgJobStatusChange(
+                                        inspectorData.tenant.id,
+                                        j.id,
+                                        e.target.value as CircularStatus
+                                      )
+                                    }
+                                    className={`min-h-[30px] rounded border px-2 text-[11px] font-bold ${
+                                      cStatus === 'active'
+                                        ? 'border-[var(--status-success)]/40 bg-[var(--status-success)]/10 text-[var(--status-success)]'
+                                        : cStatus === 'paused'
+                                        ? 'border-amber-500/40 bg-amber-500/10 text-amber-800'
+                                        : 'border-slate-400/40 bg-slate-100 text-slate-600'
+                                    }`}
+                                  >
+                                    <option value="active">Active</option>
+                                    <option value="paused">Paused</option>
+                                    <option value="inactive">Inactive</option>
+                                  </select>
+                                </td>
+                                <td className="px-3 py-2 text-right">
+                                  <div className="inline-flex items-center gap-1.5">
+                                    <button
+                                      type="button"
+                                      onClick={() => openEditOrgJob(inspectorData.tenant.id, j)}
+                                      className="min-h-[30px] rounded border border-[var(--border-hairline)] px-2 text-[11px] font-semibold hover:bg-[var(--surface-subtle)]"
+                                    >
+                                      Edit
+                                    </button>
+                                    <button
+                                      type="button"
+                                      disabled={busy}
+                                      onClick={() => handleDeleteOrgJob(inspectorData.tenant.id, j.id)}
+                                      className="min-h-[30px] rounded border border-[var(--border-hairline)] px-2 text-[11px] text-[var(--status-danger)] hover:bg-[var(--status-danger)]/10"
+                                      aria-label={`Delete ${j.code}`}
+                                    >
+                                      <Trash2 className="h-3 w-3" />
+                                    </button>
+                                  </div>
+                                </td>
+                              </tr>
+                            );
+                          })}
                         </tbody>
                       </table>
                     </div>
@@ -1836,6 +2153,203 @@ export const SuperAdminConsole: React.FC<SuperAdminConsoleProps> = ({
                 </button>
                 <button type="submit" disabled={busy} className="btn-primary px-6 text-xs">
                   {busy ? 'Saving...' : form.id ? 'Update Organization' : 'Create Organization'}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* Super Admin Create / Edit Circular Modal */}
+      {orgJobModalOpen && (
+        <div
+          className="fixed inset-0 z-[60] flex items-center justify-center bg-black/65 p-4"
+          role="dialog"
+          aria-modal="true"
+        >
+          <div className="card-surface max-h-[92vh] w-full max-w-2xl overflow-y-auto p-6">
+            <div className="flex items-center justify-between border-b border-[var(--border-hairline)] pb-3">
+              <h3 className="text-lg font-bold text-[var(--text-primary)]">
+                {orgJobForm.id ? 'Edit Organization Circular' : 'Publish New Organization Circular'}
+              </h3>
+              <button
+                type="button"
+                onClick={() => setOrgJobModalOpen(false)}
+                className="min-h-[38px] min-w-[38px] rounded-lg p-1.5 text-[var(--text-muted)] hover:bg-[var(--surface-subtle)]"
+              >
+                <X className="h-5 w-5" />
+              </button>
+            </div>
+
+            <form onSubmit={handleSaveOrgJob} className="mt-4 space-y-4">
+              {orgJobError && (
+                <p className="rounded-lg bg-[var(--status-danger)]/10 p-3 text-xs font-semibold text-[var(--status-danger)]">
+                  {orgJobError}
+                </p>
+              )}
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-4">
+                <input
+                  type="text"
+                  required
+                  placeholder="Code (e.g. AB-2026-04)"
+                  value={orgJobForm.code}
+                  onChange={(e) => setOrgJobForm({ ...orgJobForm, code: e.target.value })}
+                  className="min-h-[42px] rounded-lg border border-[var(--border-hairline)] px-3 font-mono-tabular text-sm"
+                />
+                <input
+                  type="number"
+                  required
+                  min={1}
+                  placeholder="Vacancies"
+                  value={orgJobForm.vacancies}
+                  onChange={(e) => setOrgJobForm({ ...orgJobForm, vacancies: Number(e.target.value) })}
+                  className="min-h-[42px] rounded-lg border border-[var(--border-hairline)] px-3 font-mono-tabular text-sm"
+                />
+                <input
+                  type="date"
+                  required
+                  value={orgJobForm.deadlineDate}
+                  onChange={(e) => setOrgJobForm({ ...orgJobForm, deadlineDate: e.target.value })}
+                  className="min-h-[42px] rounded-lg border border-[var(--border-hairline)] px-3 font-mono-tabular text-sm"
+                />
+                <select
+                  value={orgJobForm.circularStatus}
+                  onChange={(e) =>
+                    setOrgJobForm({ ...orgJobForm, circularStatus: e.target.value as CircularStatus })
+                  }
+                  className="min-h-[42px] rounded-lg border border-[var(--border-hairline)] bg-[var(--surface-card)] px-3 text-sm font-semibold"
+                >
+                  <option value="active">Status: Active</option>
+                  <option value="paused">Status: Paused</option>
+                  <option value="inactive">Status: Inactive</option>
+                </select>
+              </div>
+
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                <input
+                  type="text"
+                  required
+                  placeholder="Position Title (English)"
+                  value={orgJobForm.titleEn}
+                  onChange={(e) => setOrgJobForm({ ...orgJobForm, titleEn: e.target.value })}
+                  className="min-h-[42px] rounded-lg border border-[var(--border-hairline)] px-3 text-sm"
+                />
+                <input
+                  type="text"
+                  required
+                  placeholder="Position Title (বাংলা)"
+                  value={orgJobForm.titleBn}
+                  onChange={(e) => setOrgJobForm({ ...orgJobForm, titleBn: e.target.value })}
+                  className="min-h-[42px] rounded-lg border border-[var(--border-hairline)] px-3 text-sm"
+                />
+                <input
+                  type="text"
+                  required
+                  placeholder="Department (English)"
+                  value={orgJobForm.departmentEn}
+                  onChange={(e) => setOrgJobForm({ ...orgJobForm, departmentEn: e.target.value })}
+                  className="min-h-[42px] rounded-lg border border-[var(--border-hairline)] px-3 text-sm"
+                />
+                <input
+                  type="text"
+                  required
+                  placeholder="Department (বাংলা)"
+                  value={orgJobForm.departmentBn}
+                  onChange={(e) => setOrgJobForm({ ...orgJobForm, departmentBn: e.target.value })}
+                  className="min-h-[42px] rounded-lg border border-[var(--border-hairline)] px-3 text-sm"
+                />
+                <input
+                  type="text"
+                  required
+                  placeholder="Education Requirement (English)"
+                  value={orgJobForm.educationReqEn}
+                  onChange={(e) => setOrgJobForm({ ...orgJobForm, educationReqEn: e.target.value })}
+                  className="min-h-[42px] rounded-lg border border-[var(--border-hairline)] px-3 text-sm"
+                />
+                <input
+                  type="text"
+                  required
+                  placeholder="Education Requirement (বাংলা)"
+                  value={orgJobForm.educationReqBn}
+                  onChange={(e) => setOrgJobForm({ ...orgJobForm, educationReqBn: e.target.value })}
+                  className="min-h-[42px] rounded-lg border border-[var(--border-hairline)] px-3 text-sm"
+                />
+                <input
+                  type="text"
+                  required
+                  placeholder="Experience Requirement (English)"
+                  value={orgJobForm.experienceReqEn}
+                  onChange={(e) => setOrgJobForm({ ...orgJobForm, experienceReqEn: e.target.value })}
+                  className="min-h-[42px] rounded-lg border border-[var(--border-hairline)] px-3 text-sm"
+                />
+                <input
+                  type="text"
+                  required
+                  placeholder="Experience Requirement (বাংলা)"
+                  value={orgJobForm.experienceReqBn}
+                  onChange={(e) => setOrgJobForm({ ...orgJobForm, experienceReqBn: e.target.value })}
+                  className="min-h-[42px] rounded-lg border border-[var(--border-hairline)] px-3 text-sm"
+                />
+                <input
+                  type="text"
+                  required
+                  placeholder="Age Limit (English)"
+                  value={orgJobForm.ageLimitEn}
+                  onChange={(e) => setOrgJobForm({ ...orgJobForm, ageLimitEn: e.target.value })}
+                  className="min-h-[42px] rounded-lg border border-[var(--border-hairline)] px-3 text-sm"
+                />
+                <input
+                  type="text"
+                  required
+                  placeholder="Age Limit (বাংলা)"
+                  value={orgJobForm.ageLimitBn}
+                  onChange={(e) => setOrgJobForm({ ...orgJobForm, ageLimitBn: e.target.value })}
+                  className="min-h-[42px] rounded-lg border border-[var(--border-hairline)] px-3 text-sm"
+                />
+                <input
+                  type="text"
+                  required
+                  placeholder="Salary Range (English)"
+                  value={orgJobForm.salaryRangeEn}
+                  onChange={(e) => setOrgJobForm({ ...orgJobForm, salaryRangeEn: e.target.value })}
+                  className="min-h-[42px] rounded-lg border border-[var(--border-hairline)] px-3 text-sm"
+                />
+                <input
+                  type="text"
+                  required
+                  placeholder="Salary Range (বাংলা)"
+                  value={orgJobForm.salaryRangeBn}
+                  onChange={(e) => setOrgJobForm({ ...orgJobForm, salaryRangeBn: e.target.value })}
+                  className="min-h-[42px] rounded-lg border border-[var(--border-hairline)] px-3 text-sm"
+                />
+                <textarea
+                  rows={2}
+                  required
+                  placeholder="Circular Summary (English)"
+                  value={orgJobForm.circularSummaryEn}
+                  onChange={(e) => setOrgJobForm({ ...orgJobForm, circularSummaryEn: e.target.value })}
+                  className="rounded-lg border border-[var(--border-hairline)] p-2.5 text-sm sm:col-span-2"
+                />
+                <textarea
+                  rows={2}
+                  required
+                  placeholder="Circular Summary (বাংলা)"
+                  value={orgJobForm.circularSummaryBn}
+                  onChange={(e) => setOrgJobForm({ ...orgJobForm, circularSummaryBn: e.target.value })}
+                  className="rounded-lg border border-[var(--border-hairline)] p-2.5 text-sm sm:col-span-2"
+                />
+              </div>
+
+              <div className="flex justify-end gap-2 border-t border-[var(--border-hairline)] pt-3">
+                <button
+                  type="button"
+                  onClick={() => setOrgJobModalOpen(false)}
+                  className="min-h-[40px] rounded-lg border border-[var(--border-hairline)] px-4 text-xs"
+                >
+                  Cancel
+                </button>
+                <button type="submit" disabled={busy} className="btn-primary px-5 text-xs">
+                  {busy ? 'Saving...' : orgJobForm.id ? 'Update Circular' : 'Publish Circular'}
                 </button>
               </div>
             </form>
