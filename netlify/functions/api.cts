@@ -131,10 +131,41 @@ const serverlessHandler = serverless(app, {
   },
 });
 
+function initNetlifyDeploymentSeed(event: any): void {
+  try {
+    const headers = (event && typeof event === 'object' && event.headers) || {};
+    const siteId =
+      String(
+        headers['x-nf-site-id'] ||
+          headers['X-Nf-Site-Id'] ||
+          process.env.SITE_ID ||
+          ''
+      ).trim();
+    const fnName = String(process.env.AWS_LAMBDA_FUNCTION_NAME || '').trim();
+    const host = String(
+      headers['x-forwarded-host'] || headers['host'] || process.env.URL || ''
+    )
+      .split(',')[0]
+      .trim()
+      .toLowerCase();
+
+    if (siteId) {
+      (globalThis as any).__netlifySiteId = siteId;
+    }
+    const seedParts = [siteId, fnName, !siteId && !fnName ? host : ''].filter(Boolean);
+    if (seedParts.length > 0) {
+      (globalThis as any).__netlifyDeploymentSeed = seedParts.join('|');
+    }
+  } catch {
+    // ignore outside Lambda context
+  }
+}
+
 export const handler = async (event: any, context: any) => {
   if (context && typeof context === 'object') {
     context.callbackWaitsForEmptyEventLoop = false;
   }
+  initNetlifyDeploymentSeed(event);
   initNetlifyBlobsFromLambdaEvent(event);
   await hydrateStandalonePersistence();
   if (event && typeof event.path === 'string') {

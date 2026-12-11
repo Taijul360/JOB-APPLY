@@ -20,9 +20,13 @@ function deriveDeploymentKey(purpose: 'hmac' | 'doc'): Buffer | null {
     process.env.GEMINI_API_KEY,
     process.env.SUPER_ADMIN_PASSWORD,
     process.env.SITE_ID,
+    process.env.SITE_NAME,
     process.env.URL,
+    process.env.DEPLOY_PRIME_URL,
     process.env.APP_URL,
+    process.env.AWS_LAMBDA_FUNCTION_NAME,
     process.env.FIREBASE_PROJECT_ID,
+    (globalThis as any).__netlifyDeploymentSeed,
   ]
     .filter((v): v is string => typeof v === 'string' && v.trim().length > 0)
     .map((v) => v.trim());
@@ -37,7 +41,14 @@ function deriveDeploymentKey(purpose: 'hmac' | 'doc'): Buffer | null {
   }
 
   const salt = Buffer.from(
-    (process.env.SITE_ID || process.env.APP_URL || process.env.URL || 'portal-runtime-salt').trim(),
+    (
+      (globalThis as any).__netlifySiteId ||
+      process.env.SITE_ID ||
+      process.env.APP_URL ||
+      process.env.URL ||
+      process.env.AWS_LAMBDA_FUNCTION_NAME ||
+      'portal-runtime-salt'
+    ).trim(),
     'utf8'
   );
   const info = Buffer.from(

@@ -68,6 +68,7 @@ declare global {
   var _runtimeUiMongoDbName: string | undefined;
   var _standaloneBlobsHydrated: boolean | undefined;
   var _standaloneBlobsHydratePromise: Promise<void> | undefined;
+  var _standaloneLastMongoCheckAt: number | undefined;
   var _localDiskWritable: boolean | undefined;
   var _ephemeralStore:
     | {
@@ -513,7 +514,20 @@ export function isServerPersistenceActive(): boolean {
 }
 
 export async function hydrateStandalonePersistence(): Promise<void> {
-  if (global._standaloneBlobsHydrated) return;
+  if (global._standaloneBlobsHydrated) {
+    if (!getEnvMongoUri() && !global._runtimeUiMongoUri) {
+      const now = Date.now();
+      if (!global._standaloneLastMongoCheckAt || now - global._standaloneLastMongoCheckAt > 4000) {
+        global._standaloneLastMongoCheckAt = now;
+        const savedMongo = await loadPersistedMongoConfigFromBlobs().catch(() => null);
+        if (savedMongo?.uri) {
+          global._runtimeUiMongoUri = savedMongo.uri;
+          global._runtimeUiMongoDbName = savedMongo.databaseName || 'banglabank_recruitment';
+        }
+      }
+    }
+    return;
+  }
   if (global._standaloneBlobsHydratePromise) {
     return global._standaloneBlobsHydratePromise;
   }
@@ -1029,10 +1043,10 @@ export function mountStandaloneRouter(app: Express) {
 
       if (tenantRows.length > 0) {
         await targetDb.collection(`${prefix}tenants`).bulkWrite(
-          tenantRows.map((t) => ({
+          tenantRows.map(({ _id: _omitId, ...tenantDoc }) => ({
             updateOne: {
-              filter: { id: t.id },
-              update: { $set: { ...sanitizeTenant(t), syncedAt: new Date() } },
+              filter: { id: tenantDoc.id },
+              update: { $set: { ...tenantDoc, syncedAt: new Date() } },
               upsert: true,
             },
           }))

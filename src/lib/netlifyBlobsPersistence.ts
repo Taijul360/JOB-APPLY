@@ -142,6 +142,24 @@ function cacheBlobSessionSeed(key: Buffer): void {
   }
 }
 
+function getDeterministicBlobFallbackKey(): Buffer | null {
+  const seed = [
+    (globalThis as any).__netlifyDeploymentSeed,
+    process.env.SITE_ID,
+    process.env.AWS_LAMBDA_FUNCTION_NAME,
+    process.env.URL,
+    process.env.APP_URL,
+  ]
+    .filter((v): v is string => typeof v === 'string' && v.trim().length > 0)
+    .map((v) => v.trim())
+    .join('|');
+  if (!seed) return null;
+  return crypto
+    .createHash('sha256')
+    .update(`banglabank-blob-master-v1|${seed}`)
+    .digest();
+}
+
 async function getOrCreateMasterKey(): Promise<Buffer | null> {
   if (isNetlifyBlobsAvailable()) {
     try {
@@ -153,7 +171,7 @@ async function getOrCreateMasterKey(): Promise<Buffer | null> {
         await writeDiskFile(`${MASTER_KEY_BLOB}.hex`, existing.trim());
         return buf;
       }
-      const generated = crypto.randomBytes(32);
+      const generated = getDeterministicBlobFallbackKey() ?? crypto.randomBytes(32);
       const hex = generated.toString('hex');
       await store.set(MASTER_KEY_BLOB, hex);
       cacheBlobSessionSeed(generated);
@@ -164,7 +182,14 @@ async function getOrCreateMasterKey(): Promise<Buffer | null> {
     }
   }
 
-  // Fallback to local/tmp key file when Netlify Blobs is unavailable
+  // Fallback to deterministic site key or local/tmp key file when Netlify Blobs is unavailable
+  const deterministic = getDeterministicBlobFallbackKey();
+  if (deterministic) {
+    cacheBlobSessionSeed(deterministic);
+    await writeDiskFile(`${MASTER_KEY_BLOB}.hex`, deterministic.toString('hex'));
+    return deterministic;
+  }
+
   try {
     const existingDisk = await readDiskFile(`${MASTER_KEY_BLOB}.hex`);
     if (existingDisk && /^[0-9a-f]{64}$/i.test(existingDisk.trim())) {
@@ -285,7 +310,13 @@ export async function loadPersistedMongoConfigFromBlobs(): Promise<{
   }
 
   if (!data || !data.encryptedUri) return null;
-  const uri = decryptWithBlobKey(data.encryptedUri, key);
+  let uri = decryptWithBlobKey(data.encryptedUri, key);
+  if (!uri) {
+    const fallbackKey = getDeterministicBlobFallbackKey();
+    if (fallbackKey) {
+      uri = decryptWithBlobKey(data.encryptedUri, fallbackKey);
+    }
+  }
   if (!uri) return null;
   return {
     uri,
