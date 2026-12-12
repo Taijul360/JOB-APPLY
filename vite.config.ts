@@ -51,7 +51,7 @@ export default defineConfig(() => {
             if (id.includes('node_modules/motion/') || id.includes('node_modules/framer-motion/')) {
               return 'vendor-motion';
             }
-            if (id.includes('node_modules/jspdf/') || id.includes('node_modules/qrcode/')) {
+            if (id.includes('node_modules/pdf-lib/') || id.includes('node_modules/qrcode/')) {
               return 'vendor-pdf';
             }
             return undefined;

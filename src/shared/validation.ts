@@ -191,6 +191,8 @@ export const bulkApplicationUpdateSchema = z.object({
   paymentStatus: z.enum(['unpaid', 'verifying', 'approved', 'rejected']).optional(),
   examSeatPlan: z.string().trim().max(400).optional(),
   adminNotes: z.string().trim().max(600).optional(),
+  waitingReason: z.string().trim().max(500).optional(),
+  waitingDuration: z.string().trim().max(120).optional(),
 });
 
 export const superAdminSubscriptionSchema = z.object({
@@ -269,35 +271,64 @@ export function sanitizeSkillsList(input: unknown): string[] {
   return out;
 }
 
+export interface ApplicationDocMetaFields {
+  waitingReason?: string | null;
+  waitingDuration?: string | null;
+}
+
 export function parseDocumentsJson(documentsJson?: string | null): {
   summaries: Record<string, { fileName: string; mimeType: string; fileSize: number }>;
   skills: string[];
+  waitingReason: string;
+  waitingDuration: string;
 } {
-  if (!documentsJson) return { summaries: {}, skills: [] };
+  if (!documentsJson) {
+    return { summaries: {}, skills: [], waitingReason: '', waitingDuration: '' };
+  }
   try {
     const parsed = JSON.parse(documentsJson);
-    if (!parsed || typeof parsed !== 'object') return { summaries: {}, skills: [] };
-    const skills = sanitizeSkillsList((parsed as Record<string, unknown>)._skills);
+    if (!parsed || typeof parsed !== 'object') {
+      return { summaries: {}, skills: [], waitingReason: '', waitingDuration: '' };
+    }
+    const rawObj = parsed as Record<string, unknown>;
+    const skills = sanitizeSkillsList(rawObj._skills);
+    const meta = (rawObj._meta && typeof rawObj._meta === 'object'
+      ? rawObj._meta
+      : {}) as Record<string, unknown>;
+    const waitingReason =
+      typeof meta.waitingReason === 'string' ? meta.waitingReason.trim().slice(0, 500) : '';
+    const waitingDuration =
+      typeof meta.waitingDuration === 'string' ? meta.waitingDuration.trim().slice(0, 120) : '';
     const summaries: Record<string, { fileName: string; mimeType: string; fileSize: number }> = {};
     for (const [k, v] of Object.entries(parsed)) {
-      if (k === '_skills') continue;
+      if (k === '_skills' || k === '_meta') continue;
       if (v && typeof v === 'object') {
         summaries[k] = v as { fileName: string; mimeType: string; fileSize: number };
       }
     }
-    return { summaries, skills };
+    return { summaries, skills, waitingReason, waitingDuration };
   } catch {
-    return { summaries: {}, skills: [] };
+    return { summaries: {}, skills: [], waitingReason: '', waitingDuration: '' };
   }
 }
 
 export function serializeDocumentsJson(
   summaries: Record<string, { fileName: string; mimeType: string; fileSize: number }>,
-  skills: string[]
+  skills: string[],
+  meta?: ApplicationDocMetaFields
 ): string {
   const payload: Record<string, unknown> = { ...summaries };
   if (skills.length > 0) {
     payload._skills = skills;
+  }
+  const cleanReason = typeof meta?.waitingReason === 'string' ? meta.waitingReason.trim().slice(0, 500) : '';
+  const cleanDuration =
+    typeof meta?.waitingDuration === 'string' ? meta.waitingDuration.trim().slice(0, 120) : '';
+  if (cleanReason || cleanDuration) {
+    payload._meta = {
+      ...(cleanReason ? { waitingReason: cleanReason } : {}),
+      ...(cleanDuration ? { waitingDuration: cleanDuration } : {}),
+    };
   }
   return JSON.stringify(payload);
 }

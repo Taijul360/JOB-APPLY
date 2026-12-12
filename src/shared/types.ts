@@ -141,6 +141,8 @@ export interface ApplicationRecord {
   declarationAccepted: boolean;
   adminNotes: string | null;
   examSeatPlan: string | null;
+  waitingReason?: string | null;
+  waitingDuration?: string | null;
   lastActivityAt: string | null;
   submittedAt: string | null;
   updatedAt: string | null;

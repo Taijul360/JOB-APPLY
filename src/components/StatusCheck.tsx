@@ -48,7 +48,9 @@ export const StatusCheck: React.FC<StatusCheckProps> = ({
     setError(null);
     setResult(null);
     try {
-      const res = await fetch(`/api/status?id=${encodeURIComponent(clean)}`);
+      const res = await fetch(`/api/status?id=${encodeURIComponent(clean)}`, {
+        cache: 'no-store',
+      });
       const data = await res.json();
       if (!res.ok) {
         setError(data.error || 'Application ID not found.');
@@ -60,7 +62,7 @@ export const StatusCheck: React.FC<StatusCheckProps> = ({
         const qr = await QRCode.toDataURL(statusUrl, {
           margin: 1,
           width: 160,
-          color: { dark: '#0B1F3A', light: '#FFFFFF' },
+          color: { dark: '#10101e', light: '#FFFFFF' },
         });
         setQrDataUrl(qr);
       }
@@ -134,25 +136,29 @@ export const StatusCheck: React.FC<StatusCheckProps> = ({
       case 'verified':
         return {
           label: t.statusVerified,
+          badgeClass: 'border border-emerald-400/50 bg-emerald-500/20 text-emerald-100',
           color: 'text-[var(--status-success)]',
           Icon: CheckCircle2,
         };
       case 'rejected':
         return {
           label: t.statusRejected,
+          badgeClass: 'border border-red-400/50 bg-red-500/20 text-red-100',
           color: 'text-[var(--status-danger)]',
           Icon: XCircle,
         };
       case 'payment_verifying':
         return {
           label: t.statusPaymentVerifying,
+          badgeClass: 'border border-amber-300/60 bg-amber-400/20 text-amber-100',
           color: 'text-[var(--status-warning)]',
           Icon: Clock,
         };
       default:
         return {
           label: t.statusSubmittedPending,
-          color: 'text-[var(--brand-primary)]',
+          badgeClass: 'border border-amber-300/60 bg-amber-400/20 text-amber-100',
+          color: 'text-[var(--status-warning)]',
           Icon: Clock,
         };
     }
@@ -243,7 +249,7 @@ export const StatusCheck: React.FC<StatusCheckProps> = ({
                 const info = statusMeta(result.status);
                 const Icon = info.Icon;
                 return (
-                  <div className="flex items-center gap-2 rounded-lg bg-white/10 px-3.5 py-2 text-sm font-semibold text-white">
+                  <div className={`flex items-center gap-2 rounded-lg px-3.5 py-2 text-sm font-semibold ${info.badgeClass}`}>
                     <Icon className="h-4 w-4" />
                     <span>{info.label}</span>
                   </div>
@@ -252,6 +258,96 @@ export const StatusCheck: React.FC<StatusCheckProps> = ({
             </div>
 
             <div className="space-y-5 p-6 sm:p-7">
+              {(result.status === 'submitted_pending' || result.status === 'payment_verifying') && (
+                <div className="rounded-xl border border-amber-400/50 bg-amber-50/80 p-4">
+                  <div className="flex items-center gap-2 text-xs font-bold uppercase tracking-wide text-amber-900">
+                    <Clock className="h-4 w-4 text-amber-700" />
+                    <span>
+                      {lang === 'bn'
+                        ? 'ওয়েটিং স্ট্যাটাস ও অপেক্ষমাণ তথ্যের বিবরণ'
+                        : 'Waiting Status Details'}
+                    </span>
+                  </div>
+                  <div className="mt-2.5 grid grid-cols-1 gap-3 text-sm sm:grid-cols-2">
+                    <div className="rounded-lg border border-amber-200 bg-white/90 p-3">
+                      <p className="text-[11px] font-semibold text-amber-800">
+                        {lang === 'bn' ? 'ওয়েটিং-এ রাখার কারণ' : 'Reason for Waiting'}
+                      </p>
+                      <p className="mt-1 font-semibold text-[var(--text-primary)]">
+                        {result.waitingReason?.trim() ||
+                          (lang === 'bn'
+                            ? 'আবেদনপত্র ও সংযুক্ত নথিপত্র কর্তৃপক্ষের পর্যালোচনাধীন রয়েছে।'
+                            : 'Your application and documents are currently under review.')}
+                      </p>
+                    </div>
+                    <div className="rounded-lg border border-amber-200 bg-white/90 p-3">
+                      <p className="text-[11px] font-semibold text-amber-800">
+                        {lang === 'bn' ? 'কতদিনের জন্য অপেক্ষমাণ' : 'Waiting Duration'}
+                      </p>
+                      <p className="mt-1 font-semibold text-[var(--text-primary)]">
+                        {result.waitingDuration?.trim() ||
+                          (lang === 'bn'
+                            ? 'পরবর্তী নির্দেশনা না দেওয়া পর্যন্ত'
+                            : 'Until further official notice')}
+                      </p>
+                    </div>
+                  </div>
+                  {result.adminNotes?.trim() && (
+                    <p className="mt-2.5 text-xs text-amber-900/90">
+                      <span className="font-semibold">
+                        {lang === 'bn' ? 'কর্তৃপক্ষের মন্তব্য: ' : 'Authority Note: '}
+                      </span>
+                      {result.adminNotes}
+                    </p>
+                  )}
+                </div>
+              )}
+
+              {result.status === 'verified' && (
+                <div className="rounded-xl border border-emerald-400/50 bg-emerald-50/80 p-4">
+                  <div className="flex items-center gap-2 text-xs font-bold uppercase tracking-wide text-emerald-900">
+                    <CheckCircle2 className="h-4 w-4 text-emerald-700" />
+                    <span>
+                      {lang === 'bn'
+                        ? 'আবেদন অনুমোদিত হয়েছে (Approved)'
+                        : 'Application Approved & Verified'}
+                    </span>
+                  </div>
+                  <p className="mt-1.5 text-xs text-emerald-900">
+                    {lang === 'bn'
+                      ? 'আপনার আবেদন ও পেমেন্ট যাচাই সম্পন্ন হয়ে অনুমোদিত হয়েছে।'
+                      : 'Your application details and fee verification have been officially approved.'}
+                  </p>
+                  {result.adminNotes?.trim() && (
+                    <p className="mt-1.5 text-xs font-medium text-emerald-950">
+                      <span className="font-semibold">
+                        {lang === 'bn' ? 'মন্তব্য: ' : 'Note: '}
+                      </span>
+                      {result.adminNotes}
+                    </p>
+                  )}
+                </div>
+              )}
+
+              {result.status === 'rejected' && (
+                <div className="rounded-xl border border-red-400/50 bg-red-50/80 p-4">
+                  <div className="flex items-center gap-2 text-xs font-bold uppercase tracking-wide text-red-900">
+                    <XCircle className="h-4 w-4 text-red-700" />
+                    <span>
+                      {lang === 'bn'
+                        ? 'আবেদন বাতিল করা হয়েছে (Rejected)'
+                        : 'Application Rejected'}
+                    </span>
+                  </div>
+                  <p className="mt-1.5 text-xs text-red-900">
+                    {result.adminNotes?.trim() ||
+                      (lang === 'bn'
+                        ? 'যোগ্যতা বা নথিপত্রের শর্ত পূরণ না হওয়ায় আবেদনটি বাতিল করা হয়েছে।'
+                        : 'This application was not approved based on verification requirements.')}
+                  </p>
+                </div>
+              )}
+
               {result.examSeatPlan && (
                 <div className="rounded-xl border border-[var(--brand-primary)]/40 bg-[var(--brand-primary)]/10 p-4">
                   <div className="flex items-center gap-2 text-xs font-bold text-[var(--brand-primary)]">

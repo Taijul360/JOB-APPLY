@@ -762,7 +762,10 @@ app.put('/api/applications/:draftToken/step/:stepNum', async (req, res) => {
       const [updated] = await db
         .update(applications)
         .set({
-          documentsJson: serializeDocumentsJson(summaryMap, nextSkills),
+          documentsJson: serializeDocumentsJson(summaryMap, nextSkills, {
+            waitingReason: parsedDocsMeta.waitingReason,
+            waitingDuration: parsedDocsMeta.waitingDuration,
+          }),
           currentStep: Math.max(existing.currentStep, 5),
           maxStepReached: Math.max(existing.maxStepReached, 5),
           lastActivityAt: new Date(),
@@ -796,11 +799,14 @@ app.put('/api/applications/:draftToken/skills', async (req, res) => {
     }
 
     const skills = sanitizeSkillsList(req.body?.skills);
-    const { summaries } = parseDocumentsJson(appRow.documentsJson);
+    const { summaries, waitingReason, waitingDuration } = parseDocumentsJson(appRow.documentsJson);
     const [updated] = await db
       .update(applications)
       .set({
-        documentsJson: serializeDocumentsJson(summaries, skills),
+        documentsJson: serializeDocumentsJson(summaries, skills, {
+          waitingReason,
+          waitingDuration,
+        }),
         lastActivityAt: new Date(),
         updatedAt: new Date(),
       })
@@ -913,12 +919,16 @@ app.post('/api/applications/:draftToken/documents', async (req, res) => {
         fileSize: d.fileSize,
       };
     }
-    const existingSkills = parseDocumentsJson(appRow.documentsJson).skills;
+    const parsedMeta = parseDocumentsJson(appRow.documentsJson);
+    const existingSkills = parsedMeta.skills;
 
     await db
       .update(applications)
       .set({
-        documentsJson: serializeDocumentsJson(summaryMap, existingSkills),
+        documentsJson: serializeDocumentsJson(summaryMap, existingSkills, {
+          waitingReason: parsedMeta.waitingReason,
+          waitingDuration: parsedMeta.waitingDuration,
+        }),
         lastActivityAt: new Date(),
         updatedAt: new Date(),
       })
@@ -980,11 +990,15 @@ app.delete('/api/applications/:draftToken/documents/:docType', async (req, res) 
         fileSize: d.fileSize,
       };
     }
-    const existingSkills = parseDocumentsJson(appRow.documentsJson).skills;
+    const parsedMeta = parseDocumentsJson(appRow.documentsJson);
+    const existingSkills = parsedMeta.skills;
     await db
       .update(applications)
       .set({
-        documentsJson: serializeDocumentsJson(summaryMap, existingSkills),
+        documentsJson: serializeDocumentsJson(summaryMap, existingSkills, {
+          waitingReason: parsedMeta.waitingReason,
+          waitingDuration: parsedMeta.waitingDuration,
+        }),
         lastActivityAt: new Date(),
         updatedAt: new Date(),
       })
@@ -1306,6 +1320,7 @@ app.get('/api/status', async (req, res) => {
     const rawNid = match.nid || '';
     const maskedNid =
       rawNid.length > 4 ? `${'*'.repeat(rawNid.length - 4)}${rawNid.slice(-4)}` : rawNid;
+    const parsedMeta = parseDocumentsJson(match.documentsJson);
 
     res.json({
       applicationCode: match.applicationCode,
@@ -1325,6 +1340,9 @@ app.get('/api/status', async (req, res) => {
       paymentMethod: match.paymentMethod,
       trxId: match.trxId,
       examSeatPlan: match.examSeatPlan,
+      adminNotes: match.adminNotes || null,
+      waitingReason: parsedMeta.waitingReason || null,
+      waitingDuration: parsedMeta.waitingDuration || null,
       education: match.educationJson ? JSON.parse(match.educationJson) : [],
       experience: match.experienceJson ? JSON.parse(match.experienceJson) : [],
       photoDataUri,
@@ -1569,6 +1587,7 @@ app.get(
           const rawNid = a.nid || '';
           const maskedNid =
             rawNid.length > 4 ? `${'*'.repeat(rawNid.length - 4)}${rawNid.slice(-4)}` : rawNid;
+          const parsedDocs = parseDocumentsJson(a.documentsJson);
           return {
             id: a.id,
             tenantId: a.tenantId,
@@ -1586,6 +1605,8 @@ app.get(
             status: a.status,
             paymentStatus: a.paymentStatus,
             examSeatPlan: a.examSeatPlan,
+            waitingReason: (a as any).waitingReason ?? parsedDocs.waitingReason ?? null,
+            waitingDuration: (a as any).waitingDuration ?? parsedDocs.waitingDuration ?? null,
             submittedAt: a.submittedAt || a.updatedAt,
           };
         });
@@ -2477,8 +2498,11 @@ app.get('/api/admin/applications', requireAuth, requireAdmin, async (req: AuthRe
         const t = tenantMap.get(r.tenantId);
         const j = r.jobPostId ? jobMap.get(r.jobPostId) : null;
         const trxKey = r.trxId ? r.trxId.trim().toUpperCase() : '';
+        const parsedMeta = parseDocumentsJson(r.documentsJson);
         return {
           ...r,
+          waitingReason: parsedMeta.waitingReason || null,
+          waitingDuration: parsedMeta.waitingDuration || null,
           tenantNameBn: t?.nameBn || '',
           tenantNameEn: t?.nameEn || '',
           jobTitleBn: j?.titleBn || '',
@@ -2523,9 +2547,10 @@ app.post('/api/admin/applications/bulk', requireAuth, requireAdmin, async (req: 
       });
     }
 
-    const { ids, status, paymentStatus, examSeatPlan, adminNotes } = parsed.data;
+    const { ids, status, paymentStatus, examSeatPlan, adminNotes, waitingReason, waitingDuration } =
+      parsed.data;
     const existingRows = await db
-      .select({ id: applications.id, tenantId: applications.tenantId })
+      .select({ id: applications.id, tenantId: applications.tenantId, documentsJson: applications.documentsJson })
       .from(applications)
       .where(inArray(applications.id, ids));
 
@@ -2555,13 +2580,36 @@ app.post('/api/admin/applications/bulk', requireAuth, requireAdmin, async (req: 
       updateSet.adminNotes = adminNotes.trim().slice(0, 600);
     }
 
+    const hasWaitingPatch = typeof waitingReason === 'string' || typeof waitingDuration === 'string';
+    if (hasWaitingPatch) {
+      for (const row of existingRows) {
+        const meta = parseDocumentsJson(row.documentsJson);
+        const nextReason =
+          typeof waitingReason === 'string' ? waitingReason.trim().slice(0, 500) : meta.waitingReason;
+        const nextDuration =
+          typeof waitingDuration === 'string' ? waitingDuration.trim().slice(0, 120) : meta.waitingDuration;
+        await db
+          .update(applications)
+          .set({
+            ...updateSet,
+            documentsJson: serializeDocumentsJson(meta.summaries, meta.skills, {
+              waitingReason: nextReason,
+              waitingDuration: nextDuration,
+            }),
+          })
+          .where(eq(applications.id, row.id));
+      }
+      await Promise.all(existingRows.map((u) => mirrorApplicationToActiveMongo(u.id)));
+      return res.json({ updatedCount: existingRows.length });
+    }
+
     const updated = await db
       .update(applications)
       .set(updateSet)
       .where(inArray(applications.id, ids))
       .returning({ id: applications.id });
 
-    await Promise.all(updated.map((u) => mirrorApplicationToActiveMongo(u.id)));
+    void Promise.all(updated.map((u) => mirrorApplicationToActiveMongo(u.id)));
 
     res.json({ updatedCount: updated.length });
   } catch (error) {
@@ -2611,9 +2659,13 @@ app.get('/api/admin/applications/:id', requireAuth, requireAdmin, async (req: Au
       };
     });
 
+    const parsedMeta = parseDocumentsJson(appRow.documentsJson);
+
     res.json({
       application: {
         ...appRow,
+        waitingReason: parsedMeta.waitingReason || null,
+        waitingDuration: parsedMeta.waitingDuration || null,
         tenantNameEn: tenantRow?.nameEn || '',
         tenantNameBn: tenantRow?.nameBn || '',
         jobTitleEn: jobRow?.titleEn || '',
@@ -2631,7 +2683,9 @@ app.get('/api/admin/applications/:id', requireAuth, requireAdmin, async (req: Au
 app.patch('/api/admin/applications/:id/status', requireAuth, requireAdmin, async (req: AuthRequest, res) => {
   try {
     const id = Number(req.params.id);
-    const { status, paymentStatus, adminNotes, examSeatPlan } = req.body || {};
+    const { status: rawStatus, paymentStatus, adminNotes, examSeatPlan, waitingReason, waitingDuration } =
+      req.body || {};
+    const status = rawStatus === 'waiting' ? 'submitted_pending' : rawStatus;
 
     const validStatuses = ['draft', 'payment_verifying', 'submitted_pending', 'verified', 'rejected'];
     const validPayStatuses = ['unpaid', 'verifying', 'approved', 'rejected'];
@@ -2651,6 +2705,12 @@ app.patch('/api/admin/applications/:id/status', requireAuth, requireAdmin, async
       return res.status(403).json({ error: 'Forbidden for this organization.' });
     }
 
+    const existingMeta = parseDocumentsJson(existing.documentsJson);
+    const nextWaitingReason =
+      typeof waitingReason === 'string' ? waitingReason.trim().slice(0, 500) : existingMeta.waitingReason;
+    const nextWaitingDuration =
+      typeof waitingDuration === 'string' ? waitingDuration.trim().slice(0, 120) : existingMeta.waitingDuration;
+
     const [updated] = await db
       .update(applications)
       .set({
@@ -2663,14 +2723,24 @@ app.patch('/api/admin/applications/:id/status', requireAuth, requireAdmin, async
           typeof examSeatPlan === 'string'
             ? examSeatPlan.trim().slice(0, 400) || null
             : existing.examSeatPlan,
+        documentsJson: serializeDocumentsJson(existingMeta.summaries, existingMeta.skills, {
+          waitingReason: nextWaitingReason,
+          waitingDuration: nextWaitingDuration,
+        }),
         updatedAt: new Date(),
       })
       .where(eq(applications.id, id))
       .returning();
 
-    await mirrorApplicationToActiveMongo(id);
+    void mirrorApplicationToActiveMongo(id);
 
-    res.json({ application: updated });
+    res.json({
+      application: {
+        ...updated,
+        waitingReason: nextWaitingReason || null,
+        waitingDuration: nextWaitingDuration || null,
+      },
+    });
   } catch (error) {
     console.error('Status update error:', error);
     res.status(500).json({ error: 'Failed to update status.' });

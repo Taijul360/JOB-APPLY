@@ -143,6 +143,8 @@ export const AdminConsole: React.FC<AdminConsoleProps> = ({
   // Bulk selection & seat assignment
   const [selectedIds, setSelectedIds] = useState<number[]>([]);
   const [bulkSeatInput, setBulkSeatInput] = useState('');
+  const [bulkWaitingReason, setBulkWaitingReason] = useState('');
+  const [bulkWaitingDuration, setBulkWaitingDuration] = useState('');
   const [bulkFeedback, setBulkFeedback] = useState<string | null>(null);
   const [mongoDialogOpen, setMongoDialogOpen] = useState(false);
   const [mongoStatus, setMongoStatus] = useState<MongoIntegrationStatus | null>(null);
@@ -162,6 +164,8 @@ export const AdminConsole: React.FC<AdminConsoleProps> = ({
   } | null>(null);
   const [adminNotesInput, setAdminNotesInput] = useState('');
   const [examSeatPlanInput, setExamSeatPlanInput] = useState('');
+  const [waitingReasonInput, setWaitingReasonInput] = useState('');
+  const [waitingDurationInput, setWaitingDurationInput] = useState('');
   const [actionBusy, setActionBusy] = useState(false);
 
   // Tenant settings state
@@ -389,6 +393,8 @@ export const AdminConsole: React.FC<AdminConsoleProps> = ({
       setDetailApp(data);
       setAdminNotesInput(data.application.adminNotes || '');
       setExamSeatPlanInput(data.application.examSeatPlan || '');
+      setWaitingReasonInput(data.application.waitingReason || '');
+      setWaitingDurationInput(data.application.waitingDuration || '');
     }
   };
 
@@ -407,6 +413,8 @@ export const AdminConsole: React.FC<AdminConsoleProps> = ({
       if (options?.fromModal !== false) {
         payload.adminNotes = adminNotesInput;
         payload.examSeatPlan = examSeatPlanInput;
+        payload.waitingReason = waitingReasonInput;
+        payload.waitingDuration = waitingDurationInput;
       }
       const res = await fetch(`/api/admin/applications/${id}/status`, {
         method: 'PATCH',
@@ -427,10 +435,10 @@ export const AdminConsole: React.FC<AdminConsoleProps> = ({
             status === 'verified'
               ? 'Approved / Verified'
               : status === 'submitted_pending'
-              ? 'Moved to Waiting / Pending'
+              ? 'Moved to Waiting'
               : status === 'rejected'
               ? 'Rejected'
-              : 'Seat & Notes Saved'
+              : 'Waiting Info, Seat & Notes Saved'
           }`
         );
         if (options?.fromModal !== false) {
@@ -464,6 +472,8 @@ export const AdminConsole: React.FC<AdminConsoleProps> = ({
       } else if (mode === 'waiting') {
         payload.status = 'submitted_pending';
         payload.paymentStatus = 'verifying';
+        if (bulkWaitingReason.trim()) payload.waitingReason = bulkWaitingReason.trim();
+        if (bulkWaitingDuration.trim()) payload.waitingDuration = bulkWaitingDuration.trim();
       } else if (mode === 'reject') {
         payload.status = 'rejected';
         payload.paymentStatus = 'rejected';
@@ -488,6 +498,8 @@ export const AdminConsole: React.FC<AdminConsoleProps> = ({
         );
         setSelectedIds([]);
         setBulkSeatInput('');
+        setBulkWaitingReason('');
+        setBulkWaitingDuration('');
         await loadAdminData(true);
       } else {
         setBulkFeedback(data.error || 'Bulk update failed.');
@@ -1291,10 +1303,10 @@ export const AdminConsole: React.FC<AdminConsoleProps> = ({
                       <div className="flex flex-wrap items-center gap-1 rounded-lg bg-[var(--surface-subtle)] p-1">
                         {[
                           { k: 'all', label: lang === 'bn' ? 'সব' : 'All' },
-                          { k: 'submitted_pending', label: 'Pending' },
+                          { k: 'submitted_pending', label: lang === 'bn' ? 'ওয়েটিং' : 'Waiting' },
                           { k: 'payment_verifying', label: 'Verifying' },
-                          { k: 'verified', label: 'Verified' },
-                          { k: 'rejected', label: 'Rejected' },
+                          { k: 'verified', label: lang === 'bn' ? 'অনুমোদিত' : 'Approved' },
+                          { k: 'rejected', label: lang === 'bn' ? 'বাতিল' : 'Rejected' },
                           { k: 'draft', label: 'Draft' },
                         ].map((f) => (
                           <button
@@ -1403,8 +1415,22 @@ export const AdminConsole: React.FC<AdminConsoleProps> = ({
                         type="text"
                         value={bulkSeatInput}
                         onChange={(e) => setBulkSeatInput(e.target.value)}
-                        placeholder="Room / Venue & Time (optional for Verify)"
-                        className="min-h-[36px] w-64 rounded-lg border border-[var(--border-hairline)] bg-[var(--surface-card)] px-2.5 text-xs"
+                        placeholder="Room / Venue & Time (optional)"
+                        className="min-h-[36px] w-56 rounded-lg border border-[var(--border-hairline)] bg-[var(--surface-card)] px-2.5 text-xs"
+                      />
+                      <input
+                        type="text"
+                        value={bulkWaitingReason}
+                        onChange={(e) => setBulkWaitingReason(e.target.value)}
+                        placeholder={lang === 'bn' ? 'ওয়েটিং-এ রাখার কারণ' : 'Waiting reason (optional)'}
+                        className="min-h-[36px] w-48 rounded-lg border border-amber-400/50 bg-[var(--surface-card)] px-2.5 text-xs"
+                      />
+                      <input
+                        type="text"
+                        value={bulkWaitingDuration}
+                        onChange={(e) => setBulkWaitingDuration(e.target.value)}
+                        placeholder={lang === 'bn' ? 'সময়সীমা (যেমন: ৭ দিন)' : 'Duration (e.g. 7 Days)'}
+                        className="min-h-[36px] w-40 rounded-lg border border-amber-400/50 bg-[var(--surface-card)] px-2.5 text-xs"
                       />
                       <button
                         type="button"
@@ -1545,8 +1571,21 @@ export const AdminConsole: React.FC<AdminConsoleProps> = ({
                                       : 'text-[var(--status-warning)]'
                                   }
                                 >
-                                  {row.status} · {row.paymentStatus}
+                                  {row.status === 'verified'
+                                    ? 'APPROVED'
+                                    : row.status === 'rejected'
+                                    ? 'REJECTED'
+                                    : row.status === 'submitted_pending' || row.status === 'payment_verifying'
+                                    ? 'WAITING'
+                                    : row.status.toUpperCase()}{' '}
+                                  · {row.paymentStatus}
                                 </span>
+                                {(row.status === 'submitted_pending' || row.status === 'payment_verifying') &&
+                                  (row.waitingReason || row.waitingDuration) && (
+                                    <p className="mt-0.5 max-w-[200px] truncate text-[10px] font-medium text-amber-800">
+                                      {[row.waitingReason, row.waitingDuration].filter(Boolean).join(' · ')}
+                                    </p>
+                                  )}
                                 {row.examSeatPlan && (
                                   <p className="mt-0.5 max-w-[190px] truncate text-[10px] font-normal text-[var(--brand-primary)]">
                                     Seat: {row.examSeatPlan}
@@ -2886,6 +2925,80 @@ export const AdminConsole: React.FC<AdminConsoleProps> = ({
                 </div>
               )}
 
+              {/* Waiting Reason & Duration (Visible to Applicant on Status Search when Waiting) */}
+              <div className="space-y-3 rounded-xl border border-amber-400/50 bg-amber-50/60 p-4">
+                <div className="flex items-center justify-between gap-2">
+                  <p className="text-xs font-bold text-amber-900">
+                    {lang === 'bn'
+                      ? 'ওয়েটিং-এ রাখার কারণ ও সময়সীমা (আবেদনকারী সার্চ করলে দেখতে পাবেন)'
+                      : 'Waiting Reason & Duration (Shown to Applicant on ID Search)'}
+                  </p>
+                </div>
+                <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                  <div>
+                    <label className="mb-1 block text-[11px] font-semibold text-amber-950">
+                      {lang === 'bn' ? 'ওয়েটিং-এ রাখার কারণ' : 'Reason for Waiting'}
+                    </label>
+                    <input
+                      type="text"
+                      value={waitingReasonInput}
+                      onChange={(e) => setWaitingReasonInput(e.target.value)}
+                      placeholder={
+                        lang === 'bn'
+                          ? 'যেমন: ডকুমেন্ট যাচাই চলছে / পেমেন্ট ভেরিফিকেশন বাকি'
+                          : 'e.g. Document verification pending'
+                      }
+                      className="min-h-[40px] w-full rounded-[10px] border border-amber-300 bg-white px-3 text-xs"
+                    />
+                    <div className="mt-1.5 flex flex-wrap gap-1.5">
+                      {[
+                        'Document Verification Pending',
+                        'Payment / TrxID Verification',
+                        'Interview Shortlist Review',
+                        'Board Approval Pending',
+                      ].map((preset) => (
+                        <button
+                          key={preset}
+                          type="button"
+                          onClick={() => setWaitingReasonInput(preset)}
+                          className="rounded border border-amber-300 bg-white px-2 py-0.5 text-[10px] font-medium text-amber-900 hover:bg-amber-100"
+                        >
+                          {preset}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                  <div>
+                    <label className="mb-1 block text-[11px] font-semibold text-amber-950">
+                      {lang === 'bn' ? 'কতদিনের জন্য অপেক্ষমাণ (দিন / তারিখ)' : 'Waiting Duration (Days)'}
+                    </label>
+                    <input
+                      type="text"
+                      value={waitingDurationInput}
+                      onChange={(e) => setWaitingDurationInput(e.target.value)}
+                      placeholder={
+                        lang === 'bn'
+                          ? 'যেমন: ৭ কার্যদিবস / ১৫ দিন'
+                          : 'e.g. 7 Working Days / 15 Days'
+                      }
+                      className="min-h-[40px] w-full rounded-[10px] border border-amber-300 bg-white px-3 text-xs"
+                    />
+                    <div className="mt-1.5 flex flex-wrap gap-1.5">
+                      {['3 Working Days', '7 Working Days', '15 Days', '30 Days'].map((preset) => (
+                        <button
+                          key={preset}
+                          type="button"
+                          onClick={() => setWaitingDurationInput(preset)}
+                          className="rounded border border-amber-300 bg-white px-2 py-0.5 text-[10px] font-medium text-amber-900 hover:bg-amber-100"
+                        >
+                          {preset}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                </div>
+              </div>
+
               {/* Exam / Interview Seat Plan & Time */}
               <div>
                 <label className="mb-1 block text-xs font-semibold text-[var(--text-primary)]">
@@ -2937,10 +3050,10 @@ export const AdminConsole: React.FC<AdminConsoleProps> = ({
                       { fromModal: true }
                     )
                   }
-                  className="inline-flex min-h-[42px] items-center gap-1.5 rounded-[10px] border border-amber-500/50 px-4 text-xs font-semibold text-amber-800 hover:bg-amber-500/10 whitespace-nowrap"
+                  className="inline-flex min-h-[42px] items-center gap-1.5 rounded-[10px] border border-amber-500/60 bg-amber-50 px-4 text-xs font-semibold text-amber-900 hover:bg-amber-100 whitespace-nowrap"
                 >
                   <Clock className="h-4 w-4" />
-                  <span>Mark Waiting</span>
+                  <span>Mark Waiting (Save Reason & Days)</span>
                 </button>
                 <button
                   type="button"
@@ -2953,7 +3066,7 @@ export const AdminConsole: React.FC<AdminConsoleProps> = ({
                   className="inline-flex min-h-[42px] items-center gap-1.5 rounded-[10px] border border-[var(--border-hairline)] px-4 text-xs font-semibold text-[var(--text-primary)] hover:bg-[var(--surface-subtle)] whitespace-nowrap"
                 >
                   <CalendarClock className="h-4 w-4 text-[var(--brand-primary)]" />
-                  <span>Save Seat & Notes Only</span>
+                  <span>Save Waiting, Seat & Notes</span>
                 </button>
                 <button
                   type="button"
@@ -2966,7 +3079,7 @@ export const AdminConsole: React.FC<AdminConsoleProps> = ({
                   className="btn-primary inline-flex min-h-[42px] items-center gap-1.5 px-5 text-xs whitespace-nowrap"
                 >
                   <CheckCircle2 className="h-4 w-4" />
-                  <span>Verify Payment, Save Seat & Approve</span>
+                  <span>Approve & Verify</span>
                 </button>
               </div>
             </div>

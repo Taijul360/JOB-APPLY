@@ -90,6 +90,8 @@ interface GlobalFeedApp {
   status: string;
   paymentStatus: string;
   examSeatPlan?: string | null;
+  waitingReason?: string | null;
+  waitingDuration?: string | null;
   submittedAt: string | null;
 }
 
@@ -252,6 +254,8 @@ export const SuperAdminConsole: React.FC<SuperAdminConsoleProps> = ({
   const [detailActionBusy, setDetailActionBusy] = useState(false);
   const [adminNotesInput, setAdminNotesInput] = useState('');
   const [examSeatPlanInput, setExamSeatPlanInput] = useState('');
+  const [waitingReasonInput, setWaitingReasonInput] = useState('');
+  const [waitingDurationInput, setWaitingDurationInput] = useState('');
   const [previewDoc, setPreviewDoc] = useState<{
     label: string;
     mimeType: string;
@@ -863,6 +867,8 @@ export const SuperAdminConsole: React.FC<SuperAdminConsoleProps> = ({
       setDetailApp(data);
       setAdminNotesInput(data.application.adminNotes || '');
       setExamSeatPlanInput(data.application.examSeatPlan || '');
+      setWaitingReasonInput(data.application.waitingReason || '');
+      setWaitingDurationInput(data.application.waitingDuration || '');
     } finally {
       setDetailLoading(false);
     }
@@ -883,6 +889,8 @@ export const SuperAdminConsole: React.FC<SuperAdminConsoleProps> = ({
       if (options?.fromModal) {
         payload.adminNotes = adminNotesInput;
         payload.examSeatPlan = examSeatPlanInput;
+        payload.waitingReason = waitingReasonInput;
+        payload.waitingDuration = waitingDurationInput;
       }
 
       const res = await fetch(`/api/admin/applications/${appId}/status`, {
@@ -1549,6 +1557,12 @@ export const SuperAdminConsole: React.FC<SuperAdminConsoleProps> = ({
                             <p className="font-mono-tabular text-[11px] text-[var(--text-muted)]">
                               {app.submittedAt ? String(app.submittedAt).slice(0, 10) : '—'}
                             </p>
+                            {(app.status === 'submitted_pending' || app.status === 'payment_verifying') &&
+                              (app.waitingReason || app.waitingDuration) && (
+                                <p className="mt-0.5 max-w-[180px] truncate text-[10px] font-medium text-amber-800">
+                                  {[app.waitingReason, app.waitingDuration].filter(Boolean).join(' · ')}
+                                </p>
+                              )}
                             {app.examSeatPlan && (
                               <p className="mt-0.5 max-w-[170px] truncate text-[10px] font-medium text-[var(--brand-primary)]">
                                 Seat: {app.examSeatPlan}
@@ -3115,6 +3129,69 @@ export const SuperAdminConsole: React.FC<SuperAdminConsoleProps> = ({
                 </div>
               )}
 
+              <div className="space-y-3 rounded-xl border border-amber-400/50 bg-amber-50/60 p-4">
+                <p className="text-xs font-bold text-amber-900">
+                  {lang === 'bn'
+                    ? 'ওয়েটিং-এ রাখার কারণ ও সময়সীমা (আবেদনকারী সার্চ করলে দেখতে পাবেন)'
+                    : 'Waiting Reason & Duration (Shown to Applicant on ID Search)'}
+                </p>
+                <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                  <div>
+                    <label className="mb-1 block text-[11px] font-semibold text-amber-950">
+                      {lang === 'bn' ? 'ওয়েটিং-এ রাখার কারণ' : 'Reason for Waiting'}
+                    </label>
+                    <input
+                      type="text"
+                      value={waitingReasonInput}
+                      onChange={(e) => setWaitingReasonInput(e.target.value)}
+                      placeholder="e.g. Document verification pending"
+                      className="min-h-[40px] w-full rounded-[10px] border border-amber-300 bg-white px-3 text-xs"
+                    />
+                    <div className="mt-1.5 flex flex-wrap gap-1.5">
+                      {[
+                        'Document Verification Pending',
+                        'Payment / TrxID Verification',
+                        'Interview Shortlist Review',
+                        'Board Approval Pending',
+                      ].map((preset) => (
+                        <button
+                          key={preset}
+                          type="button"
+                          onClick={() => setWaitingReasonInput(preset)}
+                          className="rounded border border-amber-300 bg-white px-2 py-0.5 text-[10px] font-medium text-amber-900 hover:bg-amber-100"
+                        >
+                          {preset}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                  <div>
+                    <label className="mb-1 block text-[11px] font-semibold text-amber-950">
+                      {lang === 'bn' ? 'কতদিনের জন্য অপেক্ষমাণ (দিন / তারিখ)' : 'Waiting Duration (Days)'}
+                    </label>
+                    <input
+                      type="text"
+                      value={waitingDurationInput}
+                      onChange={(e) => setWaitingDurationInput(e.target.value)}
+                      placeholder="e.g. 7 Working Days / 15 Days"
+                      className="min-h-[40px] w-full rounded-[10px] border border-amber-300 bg-white px-3 text-xs"
+                    />
+                    <div className="mt-1.5 flex flex-wrap gap-1.5">
+                      {['3 Working Days', '7 Working Days', '15 Days', '30 Days'].map((preset) => (
+                        <button
+                          key={preset}
+                          type="button"
+                          onClick={() => setWaitingDurationInput(preset)}
+                          className="rounded border border-amber-300 bg-white px-2 py-0.5 text-[10px] font-medium text-amber-900 hover:bg-amber-100"
+                        >
+                          {preset}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                </div>
+              </div>
+
               <div>
                 <label className="mb-1 block text-xs font-semibold text-[var(--text-primary)]">
                   Interview / Exam Seat Plan & Time (Visible on Public Applicant Copy)
@@ -3168,10 +3245,10 @@ export const SuperAdminConsole: React.FC<SuperAdminConsoleProps> = ({
                       { fromModal: true }
                     )
                   }
-                  className="inline-flex min-h-[42px] items-center gap-1.5 rounded-[10px] border border-amber-500/50 px-4 text-xs font-semibold text-amber-800 hover:bg-amber-500/10 whitespace-nowrap"
+                  className="inline-flex min-h-[42px] items-center gap-1.5 rounded-[10px] border border-amber-500/60 bg-amber-50 px-4 text-xs font-semibold text-amber-900 hover:bg-amber-100 whitespace-nowrap"
                 >
                   <Clock className="h-4 w-4" />
-                  <span>Mark Waiting</span>
+                  <span>Mark Waiting (Save Reason & Days)</span>
                 </button>
                 <button
                   type="button"
@@ -3184,7 +3261,7 @@ export const SuperAdminConsole: React.FC<SuperAdminConsoleProps> = ({
                   className="inline-flex min-h-[42px] items-center gap-1.5 rounded-[10px] border border-[var(--border-hairline)] px-4 text-xs font-semibold text-[var(--text-primary)] hover:bg-[var(--surface-subtle)] whitespace-nowrap"
                 >
                   <CalendarClock className="h-4 w-4 text-[var(--brand-primary)]" />
-                  <span>Save Seat & Notes</span>
+                  <span>Save Waiting, Seat & Notes</span>
                 </button>
                 <button
                   type="button"

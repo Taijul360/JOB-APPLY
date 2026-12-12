@@ -500,6 +500,77 @@ export const ApplicationWizard: React.FC<ApplicationWizardProps> = ({
     }
   };
 
+  const optimizeImageForUpload = async (
+    file: File,
+    mimeType: string,
+    docType: string
+  ): Promise<{ base64Data: string; mimeType: string; previewUri: string }> => {
+    const readRaw = () =>
+      new Promise<string>((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(String(reader.result || ''));
+        reader.onerror = () => reject(new Error('Could not read file'));
+        reader.readAsDataURL(file);
+      });
+
+    const isRasterImage =
+      mimeType === 'image/jpeg' || mimeType === 'image/png' || mimeType === 'image/webp';
+    // Skip canvas work for PDFs and already-compact images (<= 140 KB)
+    if (!isRasterImage || file.size <= 140 * 1024) {
+      const dataUri = await readRaw();
+      const base64Data = dataUri.includes(',') ? dataUri.split(',')[1] || '' : dataUri;
+      return { base64Data, mimeType, previewUri: dataUri };
+    }
+
+    try {
+      const objectUrl = URL.createObjectURL(file);
+      try {
+        const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+          const el = new Image();
+          el.onload = () => resolve(el);
+          el.onerror = () => reject(new Error('Image decode failed'));
+          el.src = objectUrl;
+        });
+
+        const maxDim = docType === 'photo' || docType === 'signature' ? 900 : 1500;
+        const scale = Math.min(1, maxDim / Math.max(img.width || 1, img.height || 1));
+        const targetW = Math.max(1, Math.round(img.width * scale));
+        const targetH = Math.max(1, Math.round(img.height * scale));
+
+        const canvas = document.createElement('canvas');
+        canvas.width = targetW;
+        canvas.height = targetH;
+        const ctx = canvas.getContext('2d');
+        if (!ctx) throw new Error('No 2d canvas');
+
+        // Fill white background for transparent PNG/WebP converted to JPEG
+        const outMime = docType === 'signature' && mimeType === 'image/png' ? 'image/png' : 'image/jpeg';
+        if (outMime === 'image/jpeg') {
+          ctx.fillStyle = '#FFFFFF';
+          ctx.fillRect(0, 0, targetW, targetH);
+        }
+        ctx.drawImage(img, 0, 0, targetW, targetH);
+
+        const compressedUri = canvas.toDataURL(outMime, outMime === 'image/jpeg' ? 0.82 : undefined);
+        const compressedB64 = compressedUri.includes(',')
+          ? compressedUri.split(',')[1] || ''
+          : compressedUri;
+
+        if (compressedB64.length > 16 && compressedB64.length * 0.75 < file.size) {
+          return { base64Data: compressedB64, mimeType: outMime, previewUri: compressedUri };
+        }
+      } finally {
+        URL.revokeObjectURL(objectUrl);
+      }
+    } catch {
+      // fallback to raw read if browser canvas optimization fails
+    }
+
+    const rawUri = await readRaw();
+    const rawB64 = rawUri.includes(',') ? rawUri.split(',')[1] || '' : rawUri;
+    return { base64Data: rawB64, mimeType, previewUri: rawUri };
+  };
+
   const uploadSingleDocAsync = async (docType: DocType | string, file: File): Promise<boolean> => {
     if (!draftToken) return false;
     setErrorMsg(null);
@@ -540,34 +611,31 @@ export const ApplicationWizard: React.FC<ApplicationWizardProps> = ({
 
     setUploadingType(docType);
     try {
-      const dataUri = await new Promise<string>((resolve, reject) => {
-        const reader = new FileReader();
-        reader.onload = () => resolve(String(reader.result || ''));
-        reader.onerror = () => reject(new Error('Could not read file'));
-        reader.readAsDataURL(file);
-      });
-      const base64Data = dataUri.includes(',') ? dataUri.split(',')[1] || '' : dataUri;
+      const prepared = await optimizeImageForUpload(file, resolvedMime, docType);
       const res = await fetch(`/api/applications/${draftToken}/documents`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           docType,
           fileName: file.name,
-          mimeType: resolvedMime,
-          base64Data,
+          mimeType: prepared.mimeType,
+          base64Data: prepared.base64Data,
         }),
       });
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || 'Upload failed');
       setDocs((prev) => ({ ...prev, [docType]: data.document }));
-      setDocPreviews((prev) => ({ ...prev, [docType]: data.document?.dataUri || dataUri }));
+      setDocPreviews((prev) => ({
+        ...prev,
+        [docType]: data.document?.dataUri || prepared.previewUri,
+      }));
       setLastSavedText(t.autoSaved);
       return true;
     } catch (err: any) {
       setErrorMsg(err.message);
       return false;
     } finally {
-      setUploadingType(null);
+      setUploadingType((curr) => (curr === docType ? null : curr));
     }
   };
 
@@ -599,11 +667,12 @@ export const ApplicationWizard: React.FC<ApplicationWizardProps> = ({
     if (!fileList || fileList.length === 0) return;
     const files = Array.from(fileList).slice(0, 10);
     const taken = new Set(Object.keys(docs));
-    for (const file of files) {
+    const jobs = files.map((file) => {
       const nextKey = getNextIndexedDocType(prefix, taken);
       taken.add(nextKey);
-      await uploadSingleDocAsync(nextKey, file);
-    }
+      return uploadSingleDocAsync(nextKey, file);
+    });
+    await Promise.all(jobs);
   };
 
   const handleDeleteDoc = async (docType: string) => {
@@ -2109,8 +2178,8 @@ export const ApplicationWizard: React.FC<ApplicationWizardProps> = ({
                         <span>
                           {isBusy
                             ? lang === 'bn'
-                              ? 'এনক্রিপ্ট ও আপলোড হচ্ছে...'
-                              : 'Encrypting...'
+                              ? 'আপলোড হচ্ছে...'
+                              : 'Uploading...'
                             : uploaded
                             ? lang === 'bn'
                               ? 'পরিবর্তন করুন'
@@ -2172,7 +2241,7 @@ export const ApplicationWizard: React.FC<ApplicationWizardProps> = ({
                     {uploadingType?.startsWith('certificate')
                       ? lang === 'bn'
                         ? 'সনদ আপলোড হচ্ছে...'
-                        : 'Encrypting & Uploading...'
+                        : 'Uploading...'
                       : academicCertDocs.length === 0
                       ? lang === 'bn'
                         ? 'প্রথম শিক্ষাগত সনদপত্র আপলোড করুন'

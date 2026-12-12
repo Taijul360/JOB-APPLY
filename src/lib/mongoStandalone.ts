@@ -64,6 +64,8 @@ const IDLE_TIMEOUT_MS = 30 * 60 * 1000;
 declare global {
   var _standaloneMongoClient: MongoClient | undefined;
   var _standaloneMongoUri: string | undefined;
+  var _standaloneLastPingAt: number | undefined;
+  var _mongoSeededVerifiedUri: string | undefined;
   var _runtimeUiMongoUri: string | undefined;
   var _runtimeUiMongoDbName: string | undefined;
   var _standaloneBlobsHydrated: boolean | undefined;
@@ -119,25 +121,34 @@ async function getMongoDb(): Promise<Db | null> {
   const uri = getEffectiveMongoUri();
   if (!uri) return null;
   if (global._standaloneMongoClient && global._standaloneMongoUri === uri) {
+    const db = global._standaloneMongoClient.db(getMongoDbName());
+    const now = Date.now();
+    if (global._standaloneLastPingAt && now - global._standaloneLastPingAt < 30_000) {
+      return db;
+    }
     try {
-      const db = global._standaloneMongoClient.db(getMongoDbName());
       await db.command({ ping: 1 });
+      global._standaloneLastPingAt = now;
       return db;
     } catch {
       await global._standaloneMongoClient.close().catch(() => {});
       global._standaloneMongoClient = undefined;
       global._standaloneMongoUri = undefined;
+      global._standaloneLastPingAt = undefined;
     }
   }
   for (let attempt = 0; attempt < 2; attempt++) {
     try {
       const client = new MongoClient(uri, {
-        serverSelectionTimeoutMS: 8000,
-        connectTimeoutMS: 8000,
+        maxPoolSize: 5,
+        minPoolSize: 1,
+        serverSelectionTimeoutMS: 6000,
+        connectTimeoutMS: 6000,
       });
       await client.connect();
       global._standaloneMongoClient = client;
       global._standaloneMongoUri = uri;
+      global._standaloneLastPingAt = Date.now();
       return client.db(getMongoDbName());
     } catch (err) {
       if (attempt === 1) throw err;
@@ -662,9 +673,14 @@ function getEphemeralStore() {
 let _mongoBrandChecked = false;
 
 async function ensureMongoSeeded(mongoDb: Db): Promise<void> {
+  const activeKey = `${getEffectiveMongoUri()}::${getMongoDbName()}`;
+  if (global._mongoSeededVerifiedUri === activeKey && _mongoBrandChecked) {
+    return;
+  }
   const tenantsCol = mongoDb.collection('tenants');
   const existingCount = await tenantsCol.countDocuments();
   if (existingCount > 0) {
+    global._mongoSeededVerifiedUri = activeKey;
     if (!_mongoBrandChecked) {
       _mongoBrandChecked = true;
       await tenantsCol.updateMany(
@@ -740,6 +756,7 @@ async function ensureMongoSeeded(mongoDb: Db): Promise<void> {
     },
     { upsert: true }
   );
+  global._mongoSeededVerifiedUri = activeKey;
 }
 
 async function nextSequence(mongoDb: Db | null, collection: 'tenants' | 'job_posts' | 'applications'): Promise<number> {
@@ -1100,10 +1117,16 @@ export function mountStandaloneRouter(app: Express) {
     }
   }
 
-  async function runStandaloneAutoMirror(sourceMongoDb: Db | null, tenantId?: number | null) {
+  async function runStandaloneAutoMirror(
+    sourceMongoDb: Db | null,
+    tenantId?: number | null,
+    options?: { skipBlobSnapshotWhenMongoActive?: boolean }
+  ) {
     try {
       if (sourceMongoDb) {
-        await persistMongoSnapshotToBlobs(sourceMongoDb).catch(() => {});
+        if (!options?.skipBlobSnapshotWhenMongoActive) {
+          await persistMongoSnapshotToBlobs(sourceMongoDb).catch(() => {});
+        }
       } else {
         await persistEphemeralSnapshot().catch(() => {});
       }
@@ -1519,7 +1542,10 @@ export function mountStandaloneRouter(app: Express) {
             fileSize: d.fileSize,
           };
         }
-        updateFields.documentsJson = serializeDocumentsJson(summaryMap, nextSkills);
+        updateFields.documentsJson = serializeDocumentsJson(summaryMap, nextSkills, {
+          waitingReason: parsedDocsMeta.waitingReason,
+          waitingDuration: parsedDocsMeta.waitingDuration,
+        });
         updateFields.currentStep = 5;
         updateFields.maxStepReached = Math.max(existing.maxStepReached, 5);
       } else {
@@ -1528,9 +1554,10 @@ export function mountStandaloneRouter(app: Express) {
 
       if (mongoDb) {
         await mongoDb.collection('applications').updateOne({ id: existing.id }, { $set: updateFields });
-        const updated = await mongoDb.collection('applications').findOne({ id: existing.id });
-        const { _id: _, ...clean } = updated!;
-        await runStandaloneAutoMirror(mongoDb, existing.tenantId);
+        const { _id: _, ...clean } = { ...existing, ...updateFields };
+        void runStandaloneAutoMirror(mongoDb, existing.tenantId, {
+          skipBlobSnapshotWhenMongoActive: true,
+        });
         return res.json({ application: clean });
       }
       Object.assign(existing, updateFields);
@@ -1555,20 +1582,26 @@ export function mountStandaloneRouter(app: Express) {
         return res.status(400).json({ error: 'Cannot modify skills after submission.' });
       }
       const skills = sanitizeSkillsList(req.body?.skills);
-      const { summaries } = parseDocumentsJson(appRow.documentsJson);
-      const nextDocumentsJson = serializeDocumentsJson(summaries, skills);
+      const { summaries, waitingReason, waitingDuration } = parseDocumentsJson(appRow.documentsJson);
+      const nextDocumentsJson = serializeDocumentsJson(summaries, skills, {
+        waitingReason,
+        waitingDuration,
+      });
       const now = new Date().toISOString();
       if (mongoDb) {
         await mongoDb.collection('applications').updateOne(
           { id: appRow.id },
           { $set: { documentsJson: nextDocumentsJson, lastActivityAt: now, updatedAt: now } }
         );
+        void runStandaloneAutoMirror(mongoDb, appRow.tenantId, {
+          skipBlobSnapshotWhenMongoActive: true,
+        });
       } else {
         appRow.documentsJson = nextDocumentsJson;
         appRow.lastActivityAt = now;
         appRow.updatedAt = now;
+        await runStandaloneAutoMirror(mongoDb, appRow.tenantId);
       }
-      await runStandaloneAutoMirror(mongoDb, appRow.tenantId);
       res.json({ skills, application: { ...appRow, documentsJson: nextDocumentsJson } });
     } catch {
       res.status(500).json({ error: 'Failed to save skills.' });
@@ -1616,21 +1649,33 @@ export function mountStandaloneRouter(app: Express) {
         createdAt: new Date().toISOString(),
       };
 
-      const existingSkills = parseDocumentsJson(appRow.documentsJson).skills;
+      const parsedDocsMeta = parseDocumentsJson(appRow.documentsJson);
+      const existingSkills = parsedDocsMeta.skills;
       const now = new Date().toISOString();
 
       if (mongoDb) {
         await mongoDb.collection('application_documents').deleteMany({ applicationId: appRow.id, docType });
         await mongoDb.collection('application_documents').insertOne(record);
-        const allDocs = await mongoDb.collection('application_documents').find({ applicationId: appRow.id }).toArray();
-        const summaryMap: Record<string, { fileName: string; mimeType: string; fileSize: number }> = {};
-        for (const d of allDocs) {
-          summaryMap[d.docType] = { fileName: d.fileName, mimeType: d.mimeType, fileSize: d.fileSize };
-        }
+        const summaryMap: Record<string, { fileName: string; mimeType: string; fileSize: number }> = {
+          ...parsedDocsMeta.summaries,
+          [docType]: { fileName: record.fileName, mimeType: record.mimeType, fileSize: record.fileSize },
+        };
         await mongoDb.collection('applications').updateOne(
           { id: appRow.id },
-          { $set: { documentsJson: serializeDocumentsJson(summaryMap, existingSkills), lastActivityAt: now, updatedAt: now } }
+          {
+            $set: {
+              documentsJson: serializeDocumentsJson(summaryMap, existingSkills, {
+                waitingReason: parsedDocsMeta.waitingReason,
+                waitingDuration: parsedDocsMeta.waitingDuration,
+              }),
+              lastActivityAt: now,
+              updatedAt: now,
+            },
+          }
         );
+        void runStandaloneAutoMirror(mongoDb, appRow.tenantId, {
+          skipBlobSnapshotWhenMongoActive: true,
+        });
       } else {
         const s = getEphemeralStore();
         s.documents = s.documents.filter((d) => !(d.applicationId === appRow.id && d.docType === docType));
@@ -1640,12 +1685,14 @@ export function mountStandaloneRouter(app: Express) {
         for (const d of allDocs) {
           summaryMap[d.docType] = { fileName: d.fileName, mimeType: d.mimeType, fileSize: d.fileSize };
         }
-        appRow.documentsJson = serializeDocumentsJson(summaryMap, existingSkills);
+        appRow.documentsJson = serializeDocumentsJson(summaryMap, existingSkills, {
+          waitingReason: parsedDocsMeta.waitingReason,
+          waitingDuration: parsedDocsMeta.waitingDuration,
+        });
         appRow.lastActivityAt = now;
         appRow.updatedAt = now;
+        await runStandaloneAutoMirror(mongoDb, appRow.tenantId);
       }
-
-      await runStandaloneAutoMirror(mongoDb, appRow.tenantId);
 
       res.json({
         document: {
@@ -1674,19 +1721,29 @@ export function mountStandaloneRouter(app: Express) {
       if (appRow.status === 'submitted_pending' || appRow.status === 'verified') {
         return res.status(400).json({ error: 'Cannot modify documents after submission.' });
       }
-      const existingSkills = parseDocumentsJson(appRow.documentsJson).skills;
+      const parsedDocsMeta = parseDocumentsJson(appRow.documentsJson);
+      const existingSkills = parsedDocsMeta.skills;
       const now = new Date().toISOString();
       if (mongoDb) {
         await mongoDb.collection('application_documents').deleteMany({ applicationId: appRow.id, docType });
-        const remainingDocs = await mongoDb.collection('application_documents').find({ applicationId: appRow.id }).toArray();
-        const summaryMap: Record<string, { fileName: string; mimeType: string; fileSize: number }> = {};
-        for (const d of remainingDocs) {
-          summaryMap[d.docType] = { fileName: d.fileName, mimeType: d.mimeType, fileSize: d.fileSize };
-        }
+        const summaryMap = { ...parsedDocsMeta.summaries };
+        delete summaryMap[docType];
         await mongoDb.collection('applications').updateOne(
           { id: appRow.id },
-          { $set: { documentsJson: serializeDocumentsJson(summaryMap, existingSkills), lastActivityAt: now, updatedAt: now } }
+          {
+            $set: {
+              documentsJson: serializeDocumentsJson(summaryMap, existingSkills, {
+                waitingReason: parsedDocsMeta.waitingReason,
+                waitingDuration: parsedDocsMeta.waitingDuration,
+              }),
+              lastActivityAt: now,
+              updatedAt: now,
+            },
+          }
         );
+        void runStandaloneAutoMirror(mongoDb, appRow.tenantId, {
+          skipBlobSnapshotWhenMongoActive: true,
+        });
       } else {
         const s = getEphemeralStore();
         s.documents = s.documents.filter((d) => !(d.applicationId === appRow.id && d.docType === docType));
@@ -1694,11 +1751,14 @@ export function mountStandaloneRouter(app: Express) {
         for (const d of s.documents.filter((x) => x.applicationId === appRow.id)) {
           summaryMap[d.docType] = { fileName: d.fileName, mimeType: d.mimeType, fileSize: d.fileSize };
         }
-        appRow.documentsJson = serializeDocumentsJson(summaryMap, existingSkills);
+        appRow.documentsJson = serializeDocumentsJson(summaryMap, existingSkills, {
+          waitingReason: parsedDocsMeta.waitingReason,
+          waitingDuration: parsedDocsMeta.waitingDuration,
+        });
         appRow.lastActivityAt = now;
         appRow.updatedAt = now;
+        await runStandaloneAutoMirror(mongoDb, appRow.tenantId);
       }
-      await runStandaloneAutoMirror(mongoDb, appRow.tenantId);
       res.json({ ok: true });
     } catch {
       res.status(500).json({ error: 'Failed to delete document.' });
@@ -1884,15 +1944,25 @@ export function mountStandaloneRouter(app: Express) {
       const { mongoDb } = await getCtx();
       const code = String(req.query.id || '').trim().toUpperCase();
       if (!code) return res.status(400).json({ error: 'Application ID is required.' });
-      const allApps = await listApplications(mongoDb);
-      const match = allApps.find((a) => String(a.applicationCode || '').toUpperCase() === code);
+      const escapedCode = code.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      const match = mongoDb
+        ? await mongoDb
+            .collection('applications')
+            .findOne({ applicationCode: { $regex: `^${escapedCode}$`, $options: 'i' } })
+        : getEphemeralStore().applications.find(
+            (a) => String(a.applicationCode || '').toUpperCase() === code
+          );
       if (!match) return res.status(404).json({ error: 'No application found with that ID.' });
 
-      const allTenants = await listTenants(mongoDb);
-      const tenant = allTenants.find((t) => t.id === match.tenantId);
-      const jobs = await listJobs(mongoDb, match.tenantId);
-      const job = jobs.find((j) => j.id === match.jobPostId) || null;
-      const [photoDataUri, signatureDataUri] = await Promise.all([
+      const [tenant, job, photoDataUri, signatureDataUri] = await Promise.all([
+        mongoDb
+          ? mongoDb.collection('tenants').findOne({ id: match.tenantId })
+          : Promise.resolve(getEphemeralStore().tenants.find((t) => t.id === match.tenantId) || null),
+        match.jobPostId
+          ? mongoDb
+            ? mongoDb.collection('job_posts').findOne({ id: match.jobPostId })
+            : Promise.resolve(getEphemeralStore().jobPosts.find((j) => j.id === match.jobPostId) || null)
+          : Promise.resolve(null),
         getDocDataUri(mongoDb, match.id, 'photo'),
         getDocDataUri(mongoDb, match.id, 'signature'),
       ]);
@@ -1901,6 +1971,15 @@ export function mountStandaloneRouter(app: Express) {
       const maskedNid =
         match.nidMasked ||
         (rawNid.length > 4 ? `${'*'.repeat(rawNid.length - 4)}${rawNid.slice(-4)}` : rawNid);
+      const parsedMeta = parseDocumentsJson(match.documentsJson);
+      const waitingReason =
+        (typeof match.waitingReason === 'string' && match.waitingReason.trim()) ||
+        parsedMeta.waitingReason ||
+        null;
+      const waitingDuration =
+        (typeof match.waitingDuration === 'string' && match.waitingDuration.trim()) ||
+        parsedMeta.waitingDuration ||
+        null;
 
       res.json({
         applicationCode: match.applicationCode,
@@ -1920,6 +1999,9 @@ export function mountStandaloneRouter(app: Express) {
         paymentMethod: match.paymentMethod,
         trxId: match.trxId,
         examSeatPlan: match.examSeatPlan,
+        adminNotes: match.adminNotes || null,
+        waitingReason,
+        waitingDuration,
         education: match.educationJson
           ? JSON.parse(match.educationJson)
           : Array.isArray(match.education)
@@ -2082,6 +2164,7 @@ export function mountStandaloneRouter(app: Express) {
           const j = a.jobPostId ? jobMap.get(a.jobPostId) : null;
           const rawNid = String(a.nid || '');
           const maskedNid = rawNid.length > 4 ? `${'*'.repeat(rawNid.length - 4)}${rawNid.slice(-4)}` : rawNid;
+          const parsedDocs = parseDocumentsJson(a.documentsJson);
           return {
             id: a.id,
             tenantId: a.tenantId,
@@ -2099,6 +2182,8 @@ export function mountStandaloneRouter(app: Express) {
             status: a.status,
             paymentStatus: a.paymentStatus,
             examSeatPlan: a.examSeatPlan || null,
+            waitingReason: (a as any).waitingReason ?? parsedDocs.waitingReason ?? null,
+            waitingDuration: (a as any).waitingDuration ?? parsedDocs.waitingDuration ?? null,
             submittedAt: a.submittedAt || a.updatedAt,
           };
         });
@@ -2853,8 +2938,13 @@ export function mountStandaloneRouter(app: Express) {
           const t = tenantMap.get(r.tenantId);
           const j = r.jobPostId ? jobMap.get(r.jobPostId) : null;
           const trxKey = r.trxId ? String(r.trxId).trim().toUpperCase() : '';
+          const parsedMeta = parseDocumentsJson(r.documentsJson);
           return {
             ...r,
+            waitingReason:
+              (typeof r.waitingReason === 'string' && r.waitingReason) || parsedMeta.waitingReason || null,
+            waitingDuration:
+              (typeof r.waitingDuration === 'string' && r.waitingDuration) || parsedMeta.waitingDuration || null,
             tenantNameBn: t?.nameBn || '',
             tenantNameEn: t?.nameEn || '',
             jobTitleBn: j?.titleBn || '',
@@ -2893,15 +2983,70 @@ export function mountStandaloneRouter(app: Express) {
     if (parsed.data.paymentStatus) patch.paymentStatus = parsed.data.paymentStatus;
     if (parsed.data.examSeatPlan) patch.examSeatPlan = parsed.data.examSeatPlan;
     if (parsed.data.adminNotes) patch.adminNotes = parsed.data.adminNotes;
+    if (typeof parsed.data.waitingReason === 'string') {
+      patch.waitingReason = parsed.data.waitingReason.trim().slice(0, 500) || null;
+    }
+    if (typeof parsed.data.waitingDuration === 'string') {
+      patch.waitingDuration = parsed.data.waitingDuration.trim().slice(0, 120) || null;
+    }
+    const hasMetaPatch =
+      typeof parsed.data.waitingReason === 'string' || typeof parsed.data.waitingDuration === 'string';
     if (mongoDb) {
+      if (hasMetaPatch) {
+        const matched = await mongoDb.collection('applications').find({ id: { $in: parsed.data.ids } }).toArray();
+        for (const item of matched) {
+          const meta = parseDocumentsJson(item.documentsJson);
+          const nextReason =
+            typeof parsed.data.waitingReason === 'string'
+              ? parsed.data.waitingReason.trim().slice(0, 500)
+              : meta.waitingReason;
+          const nextDuration =
+            typeof parsed.data.waitingDuration === 'string'
+              ? parsed.data.waitingDuration.trim().slice(0, 120)
+              : meta.waitingDuration;
+          await mongoDb.collection('applications').updateOne(
+            { id: item.id },
+            {
+              $set: {
+                ...patch,
+                waitingReason: nextReason || null,
+                waitingDuration: nextDuration || null,
+                documentsJson: serializeDocumentsJson(meta.summaries, meta.skills, {
+                  waitingReason: nextReason,
+                  waitingDuration: nextDuration,
+                }),
+              },
+            }
+          );
+        }
+        void runStandaloneAutoMirror(mongoDb, null, { skipBlobSnapshotWhenMongoActive: true });
+        return res.json({ updatedCount: matched.length });
+      }
       const r = await mongoDb.collection('applications').updateMany({ id: { $in: parsed.data.ids } }, { $set: patch });
-      await runStandaloneAutoMirror(mongoDb);
+      void runStandaloneAutoMirror(mongoDb, null, { skipBlobSnapshotWhenMongoActive: true });
       return res.json({ updatedCount: r.modifiedCount });
     }
     let count = 0;
     for (const a of getEphemeralStore().applications) {
       if (parsed.data.ids.includes(a.id)) {
         Object.assign(a, patch);
+        if (hasMetaPatch) {
+          const meta = parseDocumentsJson(a.documentsJson);
+          const nextReason =
+            typeof parsed.data.waitingReason === 'string'
+              ? parsed.data.waitingReason.trim().slice(0, 500)
+              : meta.waitingReason;
+          const nextDuration =
+            typeof parsed.data.waitingDuration === 'string'
+              ? parsed.data.waitingDuration.trim().slice(0, 120)
+              : meta.waitingDuration;
+          a.waitingReason = nextReason || null;
+          a.waitingDuration = nextDuration || null;
+          a.documentsJson = serializeDocumentsJson(meta.summaries, meta.skills, {
+            waitingReason: nextReason,
+            waitingDuration: nextDuration,
+          });
+        }
         count++;
       }
     }
@@ -2953,9 +3098,16 @@ export function mountStandaloneRouter(app: Express) {
       return { id: d.id, docType: d.docType, fileName: d.fileName, mimeType: d.mimeType, fileSize: d.fileSize, dataUri };
     });
     const { _id: _, ...clean } = appRow;
+    const parsedMeta = parseDocumentsJson(appRow.documentsJson);
     res.json({
       application: {
         ...clean,
+        waitingReason:
+          (typeof clean.waitingReason === 'string' && clean.waitingReason) || parsedMeta.waitingReason || null,
+        waitingDuration:
+          (typeof clean.waitingDuration === 'string' && clean.waitingDuration) ||
+          parsedMeta.waitingDuration ||
+          null,
         tenantNameEn: tenantRow?.nameEn || '',
         tenantNameBn: tenantRow?.nameBn || '',
         jobTitleEn: jobRow?.titleEn || '',
@@ -2969,7 +3121,9 @@ export function mountStandaloneRouter(app: Express) {
   app.patch('/api/admin/applications/:id/status', requireAuth, requireAdmin, async (req: AuthRequest, res) => {
     const { mongoDb } = await getCtx();
     const id = Number(req.params.id);
-    const { status, paymentStatus, adminNotes, examSeatPlan } = req.body || {};
+    const { status: rawStatus, paymentStatus, adminNotes, examSeatPlan, waitingReason, waitingDuration } =
+      req.body || {};
+    const status = rawStatus === 'waiting' ? 'submitted_pending' : rawStatus;
 
     const validStatuses = ['draft', 'payment_verifying', 'submitted_pending', 'verified', 'rejected'];
     const validPayStatuses = ['unpaid', 'verifying', 'approved', 'rejected'];
@@ -2988,6 +3142,18 @@ export function mountStandaloneRouter(app: Express) {
       return res.status(403).json({ error: 'Forbidden for this organization.' });
     }
 
+    const existingMeta = parseDocumentsJson(existing.documentsJson);
+    const nextWaitingReason =
+      typeof waitingReason === 'string'
+        ? waitingReason.trim().slice(0, 500)
+        : (typeof existing.waitingReason === 'string' ? existing.waitingReason : existingMeta.waitingReason);
+    const nextWaitingDuration =
+      typeof waitingDuration === 'string'
+        ? waitingDuration.trim().slice(0, 120)
+        : (typeof existing.waitingDuration === 'string'
+            ? existing.waitingDuration
+            : existingMeta.waitingDuration);
+
     const nowIso = new Date().toISOString();
     const patch: Record<string, any> = {
       ...(status ? { status } : {}),
@@ -2997,13 +3163,20 @@ export function mountStandaloneRouter(app: Express) {
       ...(typeof examSeatPlan === 'string'
         ? { examSeatPlan: examSeatPlan.trim().slice(0, 400) || null }
         : {}),
+      waitingReason: nextWaitingReason || null,
+      waitingDuration: nextWaitingDuration || null,
+      documentsJson: serializeDocumentsJson(existingMeta.summaries, existingMeta.skills, {
+        waitingReason: nextWaitingReason,
+        waitingDuration: nextWaitingDuration,
+      }),
       updatedAt: nowIso,
     };
     if (mongoDb) {
       await mongoDb.collection('applications').updateOne({ id }, { $set: patch });
-      const updated = await mongoDb.collection('applications').findOne({ id });
-      await runStandaloneAutoMirror(mongoDb, updated?.tenantId || existing.tenantId);
-      const { _id: _, ...clean } = updated!;
+      const { _id: _, ...clean } = { ...existing, ...patch };
+      void runStandaloneAutoMirror(mongoDb, existing.tenantId, {
+        skipBlobSnapshotWhenMongoActive: true,
+      });
       return res.json({ application: clean });
     }
     Object.assign(existing, patch);
