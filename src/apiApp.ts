@@ -201,6 +201,8 @@ app.get('/api/health', (_req, res) => {
     : 'ephemeral';
   res.json({
     status: 'ok',
+    buildVersion: '2026-12-12.1',
+    features: ['fresh-step-1', 'multi-edu', 'reference-letter', 'skills-upload', 'blobs-mongo-sync'],
     dbMode,
     persistent: isPostgresConfigured() || hasEnvMongo,
     hasMongoUriEnv: hasEnvMongo,

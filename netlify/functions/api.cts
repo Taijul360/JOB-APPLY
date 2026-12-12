@@ -34,6 +34,8 @@ app.get('/api/health', async (_req, res) => {
   res.json({
     status: 'ok',
     runtime: 'netlify-serverless',
+    buildVersion: '2026-12-12.1',
+    features: ['fresh-step-1', 'multi-edu', 'reference-letter', 'skills-upload', 'blobs-mongo-sync'],
     dbMode: hasAnyMongoUri ? 'mongodb' : 'ephemeral',
     persistent: isServerPersistenceActive(),
     hasMongoUriEnv,
