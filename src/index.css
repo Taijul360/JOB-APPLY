@@ -1,9 +1,9 @@
 @import "tailwindcss";
 
 :root {
-  --brand-navy: #0B1F3A;
-  --brand-primary: #0E9F8E;
-  --brand-primary-hover: #0B8778;
+  --brand-navy: #10101e;
+  --brand-primary: #D9232E;
+  --brand-primary-hover: #B91C26;
   --surface-canvas: #F6F8FB;
   --surface-card: #FFFFFF;
   --surface-subtle: #EFF3F8;
